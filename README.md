@@ -48,8 +48,6 @@ python -m research_agent
 python -m research_agent
 ```
 
-Reports (final answers) are saved to `reports/report_<hash>.txt`.
-
 ## Architecture
 
 A custom tool-calling loop (`agent.py: run()`), no agent framework:
@@ -74,7 +72,7 @@ user query
 │      │            │                                          │
 │      └────────────┘  tool result appended to messages        │
 │                                                              │
-│   loop capped at MAX_AGENT_STEPS (default 12)                │
+│   loop capped at MAX_AGENT_STEPS (default 6)                 │
 └──────────────────────────────────────────────────────────────┘
                     │
                     ▼
@@ -85,7 +83,8 @@ user query
 - **Tool registry** (`research_agent/tools/`) — decorating a function with
   `@tool` in any `tools/*.py` module is the only wiring needed; submodules
   are auto-discovered on package import. Built-in tools: `web_search`,
-  `fetch_page`, `recall_memory`, `remember`, `final_answer`.
+  `web_search_batch`, `fetch_page`, `fetch_pages`, `recall_memory`,
+  `remember`, `final_answer`.
 - **tools/base.py** — the original factories + helpers (`build_tools`,
   `run_ddg_search`, `fetch_url`, `_extract_json_object`, `count_tokens`, …),
   re-exported from `research_agent.tools`.
@@ -123,14 +122,21 @@ LLM_TIMEOUT=180               # seconds; LLM request timeout
 EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
 
 # Search / fetch
-SEARCH_RESULTS_PER_QUERY=8
+SEARCH_RESULTS_PER_QUERY=5
 MAX_PAGE_CHARS=5000
-REQUEST_TIMEOUT=12
+REQUEST_TIMEOUT=15
+FETCH_CACHE_TTL=3600          # URL fetch cache (successes and failures); 0 disables
 
 # Agent loop
-MAX_AGENT_STEPS=12            # max tool-call turns per run
-AUTO_FETCH_TOP_N=6            # top search hits fetched automatically (no extra LLM call)
-AUTO_FETCH_MAX_TOTAL=14       # cap on auto-fetched pages per step
+MAX_AGENT_STEPS=6             # max tool-call turns per run
+RESEARCH_ROUND_LIMIT=2        # after this many research rounds, force the final answer
+AUTO_FETCH_TOP_N=3            # top search hits fetched automatically (no extra LLM call)
+AUTO_FETCH_MAX_TOTAL=6        # cap on auto-fetched pages per step
+MESSAGE_DIGEST_AFTER=2        # keep this many steps of tool results verbatim
+
+# Comma-separated domain lists; both override the built-in defaults
+AUTO_FETCH_SKIP_DOMAINS=google.com,youtube.com,reddit.com
+PREFERRED_DOMAINS=arxiv.org,nature.com,docs.python.org
 
 # Memory
 MEMORY_DIR=advanced_memory
@@ -180,16 +186,17 @@ tiny-deep-researcher/
 │   ├── config.py           # All env-read constants (incl. MAX_AGENT_STEPS)
 │   ├── agent.py            # run() — custom tool-calling loop
 │   ├── llm.py              # system prompt + tool-call parsing
-│   ├── memory.py           # Chroma add/query, Scratchpad
+│   ├── memory.py           # Chroma add/query, ConversationMemory
 │   ├── logutil.py          # colors, previews, per-step tool-call logging
 │   ├── tools/
 │   │   ├── __init__.py     # @tool registry, auto-discovery, catalog, init_tools
 │   │   ├── base.py         # original factories + helpers (was tools.py)
 │   │   ├── web_search.py   # web_search tool (DuckDuckGo)
 │   │   ├── fetch_page.py   # fetch_page tool (trafilatura)
+│   │   ├── fetch_pages.py  # fetch_pages tool (parallel fetch)
 │   │   ├── memory_tools.py # recall_memory / remember tools
 │   │   └── finalize.py     # final_answer tool + sentinel
-│   └── cli.py              # Interactive REPL, saves answer to reports/
+│   └── cli.py              # Interactive REPL
 │
 └── scripts/
     ├── setup.sh            # pip install helper

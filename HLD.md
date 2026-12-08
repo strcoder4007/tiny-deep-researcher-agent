@@ -4,6 +4,21 @@
 >
 > **Status note (historical):** This document originally described a parallel sub-agent (`Send` fan-out) orchestrator, then a **monolithic, sequential LangGraph pipeline** (`plan → search → fetch → analyze → should_continue → memory → synthesize`). Sections 1–13 below describe that removed pipeline, kept here as design history.
 
+### Diagram index
+
+| Diagram | Section |
+|---|---|
+| Top-level flow | §2 |
+| Component map (modules + external services) | §14.4 |
+| One run, end to end (sequence) | §14.5 |
+| Loop guards and exits | §14.6 |
+| Auto-fetch pipeline | §14.7 |
+| Memory read and write | §14.8 |
+| Context management | §14.9 |
+
+All diagrams describe the **current** loop. Sections 1–13 are design history and
+have no diagrams of their own.
+
 ## 1. System Overview
 
 **tiny-deep-researcher** is a local deep-research agent built on a custom lightweight tool-calling loop (`agent.py: run()` + `llm.py` + a decorated tool registry in `research_agent/tools/`). **No LangGraph.** It plans search queries from a user question, searches the web, fetches and extracts content, iterates when coverage is thin, and synthesizes a grounded, sourced answer. The LLM is served locally by an OpenAI-compatible server (`mlx_lm.server`); embeddings run locally in-process via HuggingFace.
@@ -24,16 +39,17 @@
 
 ```mermaid
 flowchart TD
-    query([User query]) --> run[agent.run]
-    run --> plan[Plan searches]
-    plan --> search[web_search / web_search_batch]
-    search --> auto_fetch[Auto-fetch top URLs]
-    auto_fetch --> llm[llm.stream_chat]
-    llm --> tool_exec{Tool calls?}
-    tool_exec -->|Yes| exec[Execute in parallel]
-    exec --> search
-    tool_exec -->|No| answer[Final answer]
-    answer --> end([END])
+    q(["User query"]) --> run["agent.run()"]
+    run --> follow{"Short follow-up?"}
+    follow -->|yes| recall["Prepend recalled memory"]
+    follow -->|no| llm
+    recall --> llm["llm.chat() → mlx_lm.server"]
+    llm -->|"JSON tool calls"| exec["Execute all calls in parallel"]
+    exec --> af["Auto-fetch top URLs in parallel"]
+    af --> hist["Append results to messages, digest, compress"]
+    hist --> llm
+    llm -->|"plain text"| ans(["Final answer"])
+    ans --> rem["Remember answer in Chroma"]
 ```
 
 The current system is a custom tool-calling loop in `agent.py: run()`.
@@ -41,7 +57,7 @@ The model plans all independent searches upfront and emits them as a
 single JSON array; multiple tool calls per turn execute in parallel via
 `ThreadPoolExecutor`. After `web_search` results arrive, the top URLs
 are auto-fetched in parallel. The model streams its response via
-`llm.stream_chat()`.
+`llm.chat()`.
 
 ---
 
@@ -86,7 +102,7 @@ Unlike the original sub-agent design, there are **no** `Annotated[..., operator.
 | Base URL | `.env`: `LLM_BASE_URL` (default `http://localhost:8080/v1`) |
 | Context window | native 262K from model `config.json` |
 | Embeddings | Local in-process `langchain_huggingface.HuggingFaceEmbeddings` (`.env`: `EMBED_MODEL`, default `sentence-transformers/all-MiniLM-L6-v2`) |
-| Streaming | `llm.stream_chat()` uses `ChatOpenAI.stream()` for real-time token output |
+| Streaming | `llm.chat()` uses `ChatOpenAI.stream()` for real-time token output |
 | Caching | `CachingEmbeddings` wrapper avoids redundant embedding computation |
 
 `create_llm()` in `tools/base.py` instantiates `ChatOpenAI` against `LLM_BASE_URL` with `max_retries=2`. Embeddings are cached in-process via `CachingEmbeddings`.
@@ -280,7 +296,7 @@ tiny-deep-researcher/
 │   ├── config.py           # All env-read constants
 │   ├── agent.py            # run() — custom tool-calling loop
 │   ├── llm.py              # system prompt + tool-call parsing
-│   ├── memory.py           # Chroma add/query, Scratchpad
+│   ├── memory.py           # Chroma add/query, ConversationMemory
 │   ├── logutil.py          # colors, previews, per-step tool-call logging
 │   ├── cli.py              # Interactive REPL (no report saving)
 │   └── tools/
@@ -339,7 +355,7 @@ Current-loop items (details in §13.15+; legacy-pipeline items §13.1–§13.14 
 | Done | Q4: cross-source reconciliation in synthesis prompt | ✅ |
 | Done | C1: context compression for long runs | ✅ |
 | Done | C2: conversation-memory summarization | ✅ |
-| Done | C3: per-run token budget guard | ✅ |
+| P2 | C3: per-run token budget guard | ⬜ |
 | Done | M1: auto-remember research results to Chroma | ✅ |
 | Done | M2: memory-first follow-ups | ✅ |
 | Done | M3: memory dedup on write | ✅ |
@@ -423,7 +439,10 @@ Statuses verified against the code. Grouped by impact area: **Speed**,
 
 #### Open — Context management
 
-_(All items implemented.)_
+- **C3. Per-run token budget guard** — the `TOKEN_BUDGET_GUARD` constant and
+  the `token_budget` variable were dead code (computed, never read) and have
+  been removed. Reopen if a hard stop on auto-fetching is needed; context
+  compression (§14.9) already bounds the prompt.
 
 #### Open — Memory
 
@@ -485,7 +504,7 @@ user query
 | `research_agent/tools/fetch_page.py` | `fetch_page(url)` → `{url, title, text}` or error dict |
 | `research_agent/tools/memory_tools.py` | `recall_memory(query, top_k=5)`, `remember(text, title="")` |
 | `research_agent/tools/finalize.py` | `final_answer(answer)` — sets a sentinel the loop reads to terminate |
-| `research_agent/llm.py` | `build_system_prompt(catalog)`, `chat(messages, llm)` → `(text, toolcall_or_none)` |
+| `research_agent/llm.py` | `build_system_prompt(catalog)`, `chat(messages, llm)` → `(text, calls, info)` |
 | `research_agent/agent.py` | `run(query)` — the step loop |
 
 Adding a tool = create `tools/<name>.py` with a `@tool`-decorated function.
@@ -504,7 +523,7 @@ tool calls in a single turn are executed in parallel via `ThreadPoolExecutor`.
 
 1. `messages = [system(catalog), user(query)]`.
 2. For `step` in `1..MAX_AGENT_STEPS` (default 6):
-   - `text, calls, info = llm.stream_chat(messages, llm)`.
+   - `text, calls, info = llm.chat(messages, llm)`.
    - Empty output → append the nudge (`config.AGENT_NUDGE`) and retry once
      (the §13.16 pattern); still empty → stop with an error.
    - No tool calls → `text` is the final answer; stop.
@@ -517,8 +536,164 @@ tool calls in a single turn are executed in parallel via `ThreadPoolExecutor`.
      per search in parallel (skipping known-bad domains like google.com,
      youtube.com, social media).
 3. Per-step logging via `logutil.tool_step`: `step N | tool=<name> | preview`.
-4. Returns `{query, answer, steps, errors}`.
+4. Returns `{query, answer, steps, errors, streamed}`.
 
 Shared `ResearchTools` (llm/embedder/vectorstore/text_splitter) are built
 once via `build_tools()` (singleton) and passed to tool modules through
 `tools.init_tools()` at loop start.
+
+### 14.4 Component map
+
+```mermaid
+flowchart LR
+    subgraph app["research_agent"]
+        cli["cli.py — REPL"] --> agent["agent.py — run()"]
+        agent --> llm["llm.py — system prompt, tool-call parsing"]
+        agent --> reg["tools/__init__.py — @tool registry"]
+        agent --> mem["memory.py — Chroma + ConversationMemory"]
+        agent --> log["logutil.py + memtrack.py — logs, step boxes"]
+        cfg["config.py — env constants"]
+        cfg -.-> agent
+        cfg -.-> llm
+        reg --> ws["web_search.py"]
+        reg --> fp["fetch_page.py"]
+        reg --> mt["memory_tools.py"]
+        reg --> fa["finalize.py"]
+        ws --> base["tools/base.py — factories, DDG, fetch, JSON helpers"]
+        fp --> base
+        mt --> mem
+    end
+    base --> ddg[("DuckDuckGo (ddgs)")]
+    base --> web[("Web pages (urllib + trafilatura)")]
+    base --> hf[("MiniLM embeddings, in-process")]
+    llm --> srv[("mlx_lm.server :8080 /v1")]
+    mem --> chroma[("./advanced_memory (Chroma)")]
+```
+
+### 14.5 One run, end to end
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant CLI as cli.py
+    participant A as agent.run()
+    participant L as llm.chat()
+    participant S as mlx_lm.server
+    participant T as TOOL_REGISTRY
+    participant D as DuckDuckGo
+    participant W as Web pages
+    participant C as Chroma
+
+    U->>CLI: query
+    CLI->>A: run(query, history)
+    A->>A: messages = system(catalog) + history + query
+    A->>A: follow-up? prepend recalled memory
+    A->>L: chat(messages)
+    L->>S: stream /v1/chat/completions
+    S-->>L: JSON array of tool calls
+    L-->>A: text, calls, info
+    A->>T: execute all calls in parallel
+    T->>D: web_search x N
+    D-->>T: url, title, snippet
+    T-->>A: results
+    A->>W: auto-fetch top URLs in parallel
+    W-->>A: page text
+    A->>A: append results, digest old ones, compress if large
+    A->>L: chat(messages)
+    L->>S: stream
+    S-->>L: plain-text answer
+    L-->>A: text (streamed to terminal)
+    A->>C: add_to_memory(answer)
+    A-->>CLI: query, answer, steps, errors, streamed
+    CLI-->>U: print answer + run summary
+```
+
+### 14.6 Loop guards and exits
+
+```mermaid
+flowchart TD
+    start(["step N of MAX_AGENT_STEPS"]) --> rounds{"research_rounds >= RESEARCH_ROUND_LIMIT?"}
+    rounds -->|yes| force["Append AGENT_FINALIZE, one LLM call"] --> done(["answer"])
+    rounds -->|no| chat["llm.chat()"]
+    chat -->|"timeout / connection error"| stop1(["stop with error"])
+    chat --> empty{"Empty output?"}
+    empty -->|yes| nudge["Append AGENT_NUDGE, retry once"]
+    nudge --> empty2{"Still empty?"}
+    empty2 -->|yes| stop2(["stop with error"])
+    empty2 -->|no| calls
+    empty -->|no| calls{"Tool calls?"}
+    calls -->|no| done
+    calls -->|yes| exec["Execute all calls in parallel"]
+    exec --> count["research_rounds += 1 if a research tool returned content"]
+    count --> brk{"2 steps in a row where everything errored?"}
+    brk -->|yes| stop3(["stop: model stuck"])
+    brk -->|no| fetch["Auto-fetch + adaptive wave (§14.7)"]
+    fetch --> append["Append assistant message + tool results"]
+    append --> ctx["Digest old results, compress if > 50% of context (§14.9)"]
+    ctx --> fin{"final_answer called?"}
+    fin -->|yes| done
+    fin -->|no| start
+```
+
+If the loop runs out of steps, the run ends with
+`stopped after N steps without a final answer`.
+
+### 14.7 Auto-fetch pipeline
+
+Runs inside `agent.py` after every step that returned `web_search` results,
+with no extra model call.
+
+```mermaid
+flowchart TD
+    s["web_search results"] --> top["Take top AUTO_FETCH_TOP_N URLs per search"]
+    top --> gate{"More than half are skip domains?"}
+    gate -->|yes| skip(["skip this search"])
+    gate -->|no| drop["Drop skip domains and domains that already failed"]
+    drop --> dedup["Drop URLs already fetched or already queued"]
+    dedup --> sort["Sort PREFERRED_DOMAINS first"]
+    sort --> cap["Cap at AUTO_FETCH_MAX_TOTAL"]
+    cap --> wave1["Wave 1: fetch in parallel, hard timeout REQUEST_TIMEOUT + 10s"]
+    wave1 --> fail["Failed domains go into failed_domains"]
+    fail --> thin{"Enough successes, but average text < AUTO_FETCH_WAVE_THRESHOLD?"}
+    thin -->|no| out(["results appended to messages"])
+    thin -->|yes| wave2["Wave 2: fetch the remaining URLs one by one"]
+    wave2 --> out
+```
+
+### 14.8 Memory read and write
+
+```mermaid
+flowchart LR
+    subgraph write["Write — remember() and auto-remember after a run"]
+        t["answer or note text"] --> min{"At least MEMORY_MIN_CHARS?"}
+        min -->|no| wdrop(["not stored"])
+        min -->|yes| split["Split: CHUNK_SIZE, CHUNK_OVERLAP"]
+        split --> dup["Compare with stored chunks, cosine >= threshold is a duplicate"]
+        dup --> add["Chroma add_documents + persist"]
+    end
+    subgraph read["Read — recall_memory() and follow-up recall"]
+        q["query"] --> sim["Chroma similarity search, top_k"]
+        sim --> boost["score + 0.05 x recency boost"]
+        boost --> thr{"score >= MEMORY_SIMILARITY_THRESHOLD?"}
+        thr -->|no| rdrop(["dropped"])
+        thr -->|yes| ctx(["injected into messages"])
+    end
+```
+
+### 14.9 Context management
+
+Three stages keep the prompt bounded on a 262K window.
+
+```mermaid
+flowchart TD
+    res["Tool result"] --> trunc["Page text cut to MESSAGE_PAGE_CHARS"]
+    trunc --> hist["Appended to messages, tagged with its step number"]
+    hist --> dig{"Step older than MESSAGE_DIGEST_AFTER steps back?"}
+    dig -->|no| keep(["kept verbatim"])
+    dig -->|yes| dig2["Tool results of that step become one-line digests of MESSAGE_DIGEST_MAX_CHARS"]
+    dig2 --> comp{"Prompt tokens > 50% of LLM_NUM_CTX?"}
+    comp -->|no| keep
+    comp -->|yes| sum["LLM summarizes the old messages into one message"]
+    sum --> bounded(["history stays bounded"])
+```

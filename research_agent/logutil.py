@@ -133,10 +133,6 @@ def tool_result(result: Any) -> str:
     return green(f"  ok: {truncate(str(result), 120)}")
 
 
-def thinking() -> str:
-    return cyan("  thinking…")
-
-
 def abbr(n: int) -> str:
     """Compact number abbreviation: 1500 -> 1.5K, 78000 -> 78K."""
     if n < 1000:
@@ -176,40 +172,6 @@ def truncate(text: str, limit: int = 200) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 1] + "…"
-
-
-def _truncate_list(items: List[Any], limit: int = 200) -> str:
-    parts = [truncate(str(i), 120) for i in items]
-    joined = "  •  ".join(parts)
-    return truncate(joined, limit)
-
-
-def model_preview(label: str, content: str, limit: int = 200) -> str:
-    preview = truncate(content, limit)
-    return (
-        "\n      "
-        + magenta(f"{label}: ")
-        + dim(preview)
-    )
-
-
-def facts_preview(facts: List[str], limit: int = 220) -> str:
-    if not facts:
-        return "\n      " + red("model output: (empty)")
-    return "\n      " + magenta("facts: ") + dim(_truncate_list(facts, limit))
-
-
-def preview_for_node(node: str, payload: dict) -> str:
-    """Return a colored, truncated preview of the node's model output."""
-    if node == "plan":
-        plan = payload.get("research_plan") or {}
-        raw = yaml_safe_dump(plan)
-        return model_preview("plan", raw)
-    if node == "analyze":
-        return facts_preview(payload.get("extracted_facts", []))
-    if node == "synthesize":
-        return model_preview("report", payload.get("final_answer") or "", 280)
-    return ""
 
 
 def tool_step(step: int, tool_name: str, preview: str, limit: int = 200) -> str:
@@ -295,12 +257,3 @@ def run_summary(
     else:
         lines.append(dim("  Errors:  ") + success("none"))
     return box(lines, " Run Summary ", C.MAGENTA)
-
-
-def yaml_safe_dump(data: Any) -> str:
-    try:
-        import yaml
-
-        return yaml.safe_dump(data, sort_keys=False, allow_unicode=True).strip()
-    except Exception:
-        return str(data)

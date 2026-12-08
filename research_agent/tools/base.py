@@ -366,12 +366,29 @@ def _download_html(url: str, timeout: int) -> str:
 
 @traceable(run_type="retriever", name="Fetch URL")
 def fetch_url(url: str, timeout: int = config.REQUEST_TIMEOUT) -> Optional[Tuple[str, str]]:
+    """Fetch ``url`` and return (title, text), cached for FETCH_CACHE_TTL.
+
+    Only http/https URLs are fetched: the model picks the URLs, and urllib
+    would happily read ``file://`` paths off the user's disk.  Failures are
+    cached too (negative cache) so a dead URL is not retried every step.
+    """
+    if not url.lower().startswith(("http://", "https://")):
+        return ("error", "unsupported URL scheme (http and https only)")
     if config.FETCH_CACHE_TTL > 0:
         with _fetch_cache_lock:
             hit = _fetch_cache.get(url)
             if hit and time.time() - hit[0] < config.FETCH_CACHE_TTL:
                 return hit[1]
+    result = _fetch_url_uncached(url, timeout)
+    if config.FETCH_CACHE_TTL > 0:
+        with _fetch_cache_lock:
+            _fetch_cache[url] = (time.time(), result)
+            while len(_fetch_cache) > config.FETCH_CACHE_MAX:
+                _fetch_cache.pop(next(iter(_fetch_cache)))
+    return result
 
+
+def _fetch_url_uncached(url: str, timeout: int) -> Optional[Tuple[str, str]]:
     # Reddit blocks scrapers; use the JSON endpoint instead.
     host = urllib.parse.urlparse(url).netloc.lower()
     if host.endswith("reddit.com"):

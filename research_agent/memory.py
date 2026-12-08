@@ -11,21 +11,6 @@ from . import config
 from .tools import ResearchTools, cosine_similarity
 
 
-class Scratchpad:
-    """Tiny in-memory working notes for the agent loop."""
-
-    def __init__(self) -> None:
-        self._notes: List[str] = []
-
-    def add(self, note: str) -> None:
-        note = (note or "").strip()
-        if note:
-            self._notes.append(note)
-
-    def render(self) -> str:
-        return "\n".join(f"- {note}" for note in self._notes)
-
-
 class ConversationMemory:
     """Simple in-memory store of previous query/answer turns.
 
@@ -60,6 +45,9 @@ class ConversationMemory:
             self._summary = f"{self._summary}\n\n{old_summary}"
         else:
             self._summary = old_summary
+        # Keep the newest text only; otherwise a long REPL session grows the
+        # prompt without bound.
+        self._summary = self._summary[-2000:]
 
     def messages(self) -> List[Any]:
         msgs: List[Any] = []
@@ -90,9 +78,9 @@ def add_to_memory(
     )
     if not docs:
         return []
-    existing = tools.vectorstore.similarity_search(
-        text, k=100
-    )
+    # Compare against the 5 most similar stored chunks: Chroma already ranks
+    # them, and embedding 100 candidates per chunk made every write slow.
+    existing = tools.vectorstore.similarity_search(text, k=5)
     filtered: List[Document] = []
     for doc in docs:
         if _is_duplicate(doc, existing, tools.embedder):

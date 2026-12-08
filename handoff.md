@@ -54,7 +54,7 @@ tiny-deep-researcher/
 │   ├── config.py           # All env-read constants
 │   ├── agent.py            # run() — custom tool-calling loop
 │   ├── llm.py              # system prompt + tool-call parsing
-│   ├── memory.py           # Chroma add/query, Scratchpad
+│   ├── memory.py           # Chroma add/query, ConversationMemory
 │   ├── logutil.py          # colors, previews, per-step tool-call logging
 │   ├── cli.py              # Interactive REPL, saves answer to reports/
 │   └── tools/

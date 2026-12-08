@@ -62,9 +62,6 @@ MEMORY_MIN_CHARS = int(os.getenv("MEMORY_MIN_CHARS", "200"))
 MEMORY_TOP_K = int(os.getenv("MEMORY_TOP_K", "5"))
 MEMORY_SIMILARITY_THRESHOLD = float(os.getenv("MEMORY_SIMILARITY_THRESHOLD", "0.35"))
 
-# Per-run token budget guard: stop auto-fetching/compress once
-# accumulated prompt tokens exceed this fraction of LLM_NUM_CTX.
-TOKEN_BUDGET_GUARD = float(os.getenv("TOKEN_BUDGET_GUARD", "0.8"))
 # Agent loop (custom tool-calling loop in agent.py)
 MAX_AGENT_STEPS = int(os.getenv("MAX_AGENT_STEPS", "6"))
 # After this many rounds whose search/fetch tools actually returned content,
@@ -82,8 +79,9 @@ AUTO_FETCH_MAX_TOTAL = int(os.getenv("AUTO_FETCH_MAX_TOTAL", "6"))
 # Keeps per-step prompt size — the dominant token cost — bounded.
 MESSAGE_PAGE_CHARS = int(os.getenv("MESSAGE_PAGE_CHARS", "5000"))
 # Domains to skip during auto-fetch (trafilatura can't extract content
-# from these or they block automated access).
-AUTO_FETCH_SKIP_DOMAINS: list[str] = [
+# from these or they block automated access).  Override with a
+# comma-separated AUTO_FETCH_SKIP_DOMAINS in .env.
+_DEFAULT_SKIP_DOMAINS = [
     "google.com",
     "youtube.com",
     "youtu.be",
@@ -97,10 +95,16 @@ AUTO_FETCH_SKIP_DOMAINS: list[str] = [
     "stackoverflow.com",
     "stackexchange.com",
 ]
+AUTO_FETCH_SKIP_DOMAINS: list[str] = [
+    d.strip()
+    for d in os.getenv("AUTO_FETCH_SKIP_DOMAINS", ",".join(_DEFAULT_SKIP_DOMAINS)).split(",")
+    if d.strip()
+]
 # Reputable sources the agent prioritizes during auto-fetch.
 # Domains here are fetched before non-listed domains when
-# multiple search results are available.
-PREFERRED_DOMAINS: list[str] = [
+# multiple search results are available.  Override with a
+# comma-separated PREFERRED_DOMAINS in .env.
+_DEFAULT_PREFERRED_DOMAINS = [
     "arxiv.org",
     "openreview.net",
     "aclanthology.org",
@@ -219,6 +223,11 @@ PREFERRED_DOMAINS: list[str] = [
     "forum.manjaro.org",
     "forum.level1techs.com",
 ]
+PREFERRED_DOMAINS: list[str] = [
+    d.strip()
+    for d in os.getenv("PREFERRED_DOMAINS", ",".join(_DEFAULT_PREFERRED_DOMAINS)).split(",")
+    if d.strip()
+]
 # Nudge appended once when the model returns empty/degenerate output.
 AGENT_NUDGE = "Output only the JSON tool call or your final answer."
 
@@ -229,11 +238,11 @@ AGENT_FINALIZE = (
     "Write the final answer as plain text. Do NOT call any tools."
 )
 
-# Digest old tool results: after this many steps, compress older
-# tool-result messages into one-line digests to save prompt tokens.
-# Lower values reduce TTFT for subsequent steps by keeping the
-# prompt smaller. 1 = digest after the first step.
-MESSAGE_DIGEST_AFTER = int(os.getenv("MESSAGE_DIGEST_AFTER", "1"))
+# Digest old tool results: tool results from steps older than this many
+# steps back are compressed into one-line digests to save prompt tokens.
+# The cutoff is by step, so a batched turn's results are digested together.
+# 2 keeps both research rounds verbatim for the final answer.
+MESSAGE_DIGEST_AFTER = int(os.getenv("MESSAGE_DIGEST_AFTER", "2"))
 # Max chars kept per digested tool result line.
 MESSAGE_DIGEST_MAX_CHARS = int(os.getenv("MESSAGE_DIGEST_MAX_CHARS", "300"))
 

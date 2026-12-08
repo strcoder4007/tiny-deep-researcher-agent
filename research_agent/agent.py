@@ -116,34 +116,26 @@ def _digest_message(msg: Any) -> str:
     return content[: config.MESSAGE_DIGEST_MAX_CHARS]
 
 
-def _digest_old_messages(
-    messages: List[Any], current_step: int
-) -> None:
-    """Replace older tool-result messages with one-line digests.
+def _digest_old_messages(messages: List[Any], current_step: int) -> None:
+    """Replace tool results older than the last ``MESSAGE_DIGEST_AFTER``
+    steps with one-line digests.
 
-    Keeps the most recent ``MESSAGE_DIGEST_AFTER`` steps' tool results
-    verbatim; older ones are compressed to save prompt tokens.
+    Every tool-result message carries its step number in
+    ``additional_kwargs["step"]``, so the cutoff is by step, not by message
+    count: one batched turn can produce a dozen tool results, and all of them
+    stay verbatim until that whole step is old enough to digest.
     """
-    if config.MESSAGE_DIGEST_AFTER <= 0 or current_step <= config.MESSAGE_DIGEST_AFTER:
+    keep = config.MESSAGE_DIGEST_AFTER
+    if keep <= 0:
         return
-    # Walk backwards to find the boundary of recent tool results.
-    # We keep the last MESSAGE_DIGEST_AFTER tool-result messages.
-    tool_result_indices: List[int] = []
-    for i in range(len(messages) - 1, -1, -1):
-        msg = messages[i]
+    cutoff = current_step - keep
+    for msg in messages:
         content = getattr(msg, "content", "")
-        if isinstance(content, str) and content.startswith("Tool result ("):
-            tool_result_indices.append(i)
-            if len(tool_result_indices) >= config.MESSAGE_DIGEST_AFTER:
-                break
-    # Digest all tool-result messages older than the kept ones.
-    keep_set = set(tool_result_indices)
-    for i, msg in enumerate(messages):
-        if i in keep_set:
+        if not (isinstance(content, str) and content.startswith("Tool result (")):
             continue
-        content = getattr(msg, "content", "")
-        if isinstance(content, str) and content.startswith("Tool result ("):
-            messages[i] = HumanMessage(content=_digest_message(msg))
+        if (getattr(msg, "additional_kwargs", None) or {}).get("step", 0) > cutoff:
+            continue
+        msg.content = _digest_message(msg)
 
 
 def _compress_messages(
@@ -331,20 +323,19 @@ def run(
     total_tool_time = 0.0
     total_fetch_time = 0.0
     context_total = config.LLM_NUM_CTX
-    token_budget = context_total * config.TOKEN_BUDGET_GUARD
     consecutive_error_steps = 0
     # Rounds that returned real research material; used by the relaxed
     # ending condition below to stop once research is done.
     research_rounds = 0
-    # Circuit breaker below reads these from the previous step, so they
-    # must exist before the loop starts (step 1 included).
-    auto_urls: List[str] = []
-    auto_results: List[tuple[str, Any]] = []
     # Track domains that consistently fail extraction so we
     # can skip them in future auto-fetches within this run.
     failed_domains: set = set()
 
     for step in range(1, max_steps + 1):
+        # Reset per step: the circuit breaker below reads these, and stale
+        # values from the previous step would count one failed wave twice.
+        auto_urls: List[str] = []
+        auto_results: List[tuple[str, Any]] = []
         # Relaxed ending: once enough successful research rounds have been
         # logged, don't let the model open yet another research round — it
         # ends the loop by writing the answer, instead of grinding through
@@ -478,7 +469,6 @@ def run(
             for call in calls
             if call["tool"] == "fetch_page"
         }
-        auto_urls: List[str] = []
         from urllib.parse import urlparse
 
         def _skipped(url: str) -> bool:
@@ -529,7 +519,6 @@ def run(
                 fetch_futures = {
                     executor.submit(fetch_fn["fn"], url): url for url in auto_urls
                 }
-                auto_results: List[tuple[str, Any]] = []
                 try:
                     for future, url in fetch_futures.items():
                         started_f = time.perf_counter()
@@ -591,6 +580,8 @@ def run(
                         failed_domains.add(urlparse(url).netloc.lower())
 
         step_elapsed = time.perf_counter() - step_started
+        total_tool_time += tool_time
+        total_fetch_time += fetch_time
         if verbose:
             logutil._print(
                 memtrack.step_footer(
@@ -602,13 +593,16 @@ def run(
 
         # Add all results to messages and check for termination.
         has_final = False
+        messages.append(AIMessage(content=text))
         for call, (name, result, _, _) in zip(calls, executed):
             args = call["args"]
             steps.append({"step": step, "tool": name, "args": args, "result": result})
 
-            messages.append(AIMessage(content=text))
             messages.append(
-                HumanMessage(content=f"Tool result ({name}):\n{_for_message(result)}")
+                HumanMessage(
+                    content=f"Tool result ({name}):\n{_for_message(result)}",
+                    additional_kwargs={"step": step},
+                )
             )
 
             if name == "final_answer":
@@ -626,7 +620,8 @@ def run(
                 )
                 messages.append(
                     HumanMessage(
-                        content=f"Tool result (fetch_page, auto-fetched for {url}):\n{_for_message(res)}"
+                        content=f"Tool result (fetch_page, auto-fetched for {url}):\n{_for_message(res)}",
+                        additional_kwargs={"step": step},
                     )
                 )
 
