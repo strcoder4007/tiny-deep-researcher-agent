@@ -6,3 +6,6 @@ venv
 reports
 tmp
 logs
+.omp
+.ruff_cache
+.understand-anything
