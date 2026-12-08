@@ -8,6 +8,7 @@ sentence-transformers
 numpy
 ddgs
 trafilatura
+pypdf
 pydantic
 langsmith
 python-dotenv

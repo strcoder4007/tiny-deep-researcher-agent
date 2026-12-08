@@ -41,7 +41,7 @@ Day of week: {day_of_week}
 
 ## Tools
 {catalog}
-
+{sources_note}
 To use a tool, reply with ONLY a JSON block, nothing else:
 ```json
 {{"tool": "<name>", "args": {{"<arg>": <value>}}}}
@@ -81,12 +81,13 @@ You can call multiple tools in a single turn by returning a JSON array:
 """
 
 
-def build_system_prompt(catalog: str) -> str:
+def build_system_prompt(catalog: str, sources_note: str = "") -> str:
     now = datetime.now()
     return _PROMPT_TEMPLATE.format(
         current_date=now.strftime("%Y-%m-%d"),
         day_of_week=now.strftime("%A"),
         catalog=catalog,
+        sources_note=f"\n{sources_note}\n" if sources_note else "",
     )
 
 

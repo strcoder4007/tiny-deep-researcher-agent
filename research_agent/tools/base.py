@@ -335,13 +335,14 @@ _BROWSER_UA = (
 )
 
 
-def _download_html(url: str, timeout: int) -> str:
-    """Download a URL and return the decoded HTML text.
+def _download(url: str, timeout: int) -> Tuple[bytes, str]:
+    """Download a URL and return (decompressed body, content type).
 
     trafilatura's own fetch_url returns the compressed body undecoded for
     some sites, so extraction fails with "page content could not be
     parsed".  Download ourselves with a browser UA and decompress
-    gzip/br/deflate before handing the HTML to trafilatura.
+    gzip/br/deflate before handing the HTML to trafilatura.  The content type
+    is returned so PDF responses can be routed to a PDF reader.
     """
     req = urllib.request.Request(
         url,
@@ -354,14 +355,26 @@ def _download_html(url: str, timeout: int) -> str:
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
-    enc = (resp.headers.get("Content-Encoding") or "").lower()
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+        content_type = resp.headers.get("Content-Type") or ""
     if "gzip" in enc:
         raw = gzip.decompress(raw)
     elif "br" in enc and brotli is not None:
         raw = brotli.decompress(raw)
     elif "deflate" in enc:
         raw = zlib.decompress(raw)
-    return raw.decode("utf-8", errors="replace")
+    return raw, content_type
+
+
+def _extract_pdf_text(raw: bytes) -> str:
+    """Extract text from a PDF body. Imported lazily so a missing pypdf only
+    breaks PDF fetching, not HTML fetching."""
+    import io
+
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(raw))
+    return "\n\n".join((page.extract_text() or "") for page in reader.pages)
 
 
 @traceable(run_type="retriever", name="Fetch URL")
@@ -407,27 +420,39 @@ def _fetch_url_uncached(url: str, timeout: int) -> Optional[Tuple[str, str]]:
             return ("error", f"network error: {type(exc).__name__}: {exc}")
 
     try:
-        html = _download_html(url, timeout)
+        raw, content_type = _download(url, timeout)
     except Exception as exc:
         return ("error", f"network error: {type(exc).__name__}: {exc}")
 
-    if not html or not html.strip():
-        return ("error", "no content downloaded (empty response or blocked by server)")
-
-    text = trafilatura.extract(
-        html,
-        output_format="markdown",
-        favor_precision=False,
-        include_comments=False,
-        include_tables=False,
-    )
-    if not text:
-        return ("error", "extraction failed (page content could not be parsed)")
+    is_pdf = "pdf" in content_type.lower() or url.lower().split("?")[0].endswith(".pdf")
+    if is_pdf:
+        try:
+            text = _extract_pdf_text(raw)
+        except Exception as exc:
+            return ("error", f"pdf extraction failed: {type(exc).__name__}: {exc}")
+        if not text.strip():
+            return ("error", "extraction failed (pdf has no extractable text)")
+        title = url
+    else:
+        html = raw.decode("utf-8", errors="replace")
+        if not html.strip():
+            return ("error", "no content downloaded (empty response or blocked by server)")
+        text = trafilatura.extract(
+            html,
+            output_format="markdown",
+            favor_precision=False,
+            include_comments=False,
+            # Specs, prices and benchmarks live in tables; without this they
+            # are silently dropped from the extracted text.
+            include_tables=True,
+        )
+        if not text:
+            return ("error", "extraction failed (page content could not be parsed)")
+        metadata = trafilatura.extract_metadata(html)
+        title = (metadata.title.strip() if metadata and metadata.title else None) or url
 
     if len(text) > config.MAX_PAGE_CHARS:
         text = text[: config.MAX_PAGE_CHARS]
-    metadata = trafilatura.extract_metadata(html)
-    title = (metadata.title.strip() if metadata and metadata.title else None) or url
     return (title, text)
 
 

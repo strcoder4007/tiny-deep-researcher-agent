@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-from . import config, llm, logutil, memtrack, memory
+from . import config, llm, logutil, memtrack, memory, retrieve, sources
 from .memory import ConversationMemory
 from .tools import (
     TOOL_REGISTRY,
@@ -303,7 +303,11 @@ def run(
     logutil._print(logutil.header(f"Query: {query}"))
 
     messages: List[Any] = [
-        SystemMessage(content=llm.build_system_prompt(build_catalog())),
+        SystemMessage(
+            content=llm.build_system_prompt(
+                build_catalog(), sources.sources_note(query)
+            )
+        ),
     ]
     if history is not None:
         messages.extend(history.messages())
@@ -330,6 +334,9 @@ def run(
     # Track domains that consistently fail extraction so we
     # can skip them in future auto-fetches within this run.
     failed_domains: set = set()
+    # Domains that fit the topic of this query; fetched before the generic
+    # preferred list (see research_agent/sources.py).
+    topic_domains = sources.topic_domains(query)
 
     for step in range(1, max_steps + 1):
         # Reset per step: the circuit breaker below reads these, and stale
@@ -496,12 +503,15 @@ def run(
                     and url not in auto_urls
                 ):
                     auto_urls.append(url)
-        # Prioritize reputable domains: preferred domains first.
-        def _preferred(url: str) -> bool:
+        # Fetch order: sources that fit the topic, then the generic preferred
+        # list, then everything else.
+        def _rank(url: str) -> int:
             domain = urlparse(url).netloc.lower()
-            return any(pref in domain for pref in config.PREFERRED_DOMAINS)
+            if any(topic in domain for topic in topic_domains):
+                return 0
+            return 1 if any(pref in domain for pref in config.PREFERRED_DOMAINS) else 2
 
-        auto_urls.sort(key=lambda u: (0 if _preferred(u) else 1, u))
+        auto_urls.sort(key=lambda u: (_rank(u), u))
         auto_urls = auto_urls[: config.AUTO_FETCH_MAX_TOTAL]
         if auto_urls:
             fetch_fn = get_tool("fetch_page")
@@ -614,13 +624,27 @@ def run(
                 has_final = True
 
         if auto_urls:
+            pages = []
             for url, res in auto_results:
                 steps.append(
                     {"step": step, "tool": "fetch_page", "args": {"url": url}, "result": res}
                 )
+                if isinstance(res, dict) and res.get("text"):
+                    pages.append((url, res["text"]))
+            # Only the passages that answer the query go into the prompt; the
+            # full page text stays in `steps`. Falls back to the truncated
+            # page when retrieval is off or the embedder fails.
+            grouped = retrieve.passages(tools, query, pages)
+            for url, res in auto_results:
+                if url in grouped:
+                    body = "\n\n".join(grouped[url])
+                    label = f"fetch_page, passages retrieved for {url}"
+                else:
+                    body = _for_message(res)
+                    label = f"fetch_page, auto-fetched for {url}"
                 messages.append(
                     HumanMessage(
-                        content=f"Tool result (fetch_page, auto-fetched for {url}):\n{_for_message(res)}",
+                        content=f"Tool result ({label}):\n{body}",
                         additional_kwargs={"step": step},
                     )
                 )

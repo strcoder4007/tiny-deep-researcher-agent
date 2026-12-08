@@ -1,15 +1,41 @@
 import os
+import platform
 from pathlib import Path
 
 # Model configuration
-# LLM is served by any OpenAI-compatible HTTP server (e.g. mlx_lm.server).
-LLM_MODEL = os.getenv("LLM_MODEL", "Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit")
+# The agent only speaks the OpenAI-compatible HTTP API, so the backend decides
+# nothing at runtime except the default model and how scripts/serve.sh starts
+# the server.  "mlx" on Apple Silicon, "vllm" on Linux + NVIDIA.
+def _detect_backend() -> str:
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        return "mlx"
+    return "vllm"
+
+
+LLM_BACKEND = os.getenv("LLM_BACKEND", _detect_backend()).lower()
+_DEFAULT_MODELS = {
+    # MLX-only 4-bit conversion: cannot be loaded on NVIDIA.
+    "mlx": "Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit",
+    # Same weights in BF16 safetensors. vLLM quantizes them to 4-bit at load
+    # time (--quantization bitsandbytes) so they fit a 16 GB card.
+    "vllm": "Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash",
+}
+if LLM_BACKEND not in _DEFAULT_MODELS:
+    raise SystemExit(
+        f"LLM_BACKEND must be one of {sorted(_DEFAULT_MODELS)}, got {LLM_BACKEND!r}"
+    )
+
+LLM_MODEL = os.getenv("LLM_MODEL", _DEFAULT_MODELS[LLM_BACKEND])
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:8080/v1")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "not-needed")
-# Native context length (262K) comes from the model's config.json;
-# mlx_lm.server has no --max-context flag. This constant is used for
-# context-usage tracking in the agent loop.
-LLM_NUM_CTX = int(os.getenv("LLM_NUM_CTX", "262144"))
+# Served context window. MLX uses the model's native 262K (no server flag);
+# vLLM is started with --max-model-len, which has to leave room for the KV
+# cache, so the default is smaller there. Used for context tracking and for
+# the compression trigger in the agent loop.
+LLM_MAX_MODEL_LEN = int(
+    os.getenv("LLM_MAX_MODEL_LEN", "32768" if LLM_BACKEND == "vllm" else "262144")
+)
+LLM_NUM_CTX = int(os.getenv("LLM_NUM_CTX", str(LLM_MAX_MODEL_LEN)))
 
 # Embeddings: in-process HuggingFace sentence-transformers (no external server needed).
 EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
@@ -249,3 +275,15 @@ MESSAGE_DIGEST_MAX_CHARS = int(os.getenv("MESSAGE_DIGEST_MAX_CHARS", "300"))
 # Adaptive fetch: minimum successful fetches before considering the
 # coverage sufficient (avoids fetching more when we already have enough).
 AUTO_FETCH_MIN_SUCCESSFUL = int(os.getenv("AUTO_FETCH_MIN_SUCCESSFUL", "3"))
+
+# Page-level retrieval: auto-fetched pages are chunked and embedded, and only
+# the passages most similar to the query are appended to the message history.
+# 0 disables retrieval and appends the truncated page text as before.
+RETRIEVE_TOP_K = int(os.getenv("RETRIEVE_TOP_K", "8"))
+
+# Code sandbox tool (tools/code_sandbox.py). Off by default: the agent reads
+# untrusted web pages, and a hostile page can ask the model to run code.
+SANDBOX_ENABLED = os.getenv("SANDBOX_ENABLED", "0") == "1"
+SANDBOX_TIMEOUT = int(os.getenv("SANDBOX_TIMEOUT", "10"))
+SANDBOX_MAX_OUTPUT_CHARS = int(os.getenv("SANDBOX_MAX_OUTPUT_CHARS", "4000"))
+SANDBOX_MEMORY_MB = int(os.getenv("SANDBOX_MEMORY_MB", "1024"))

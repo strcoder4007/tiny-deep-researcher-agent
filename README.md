@@ -9,33 +9,47 @@ lightweight tool-calling loop (no LangGraph). The model answers questions by
 calling tools — web search, page fetch, long-term memory — one JSON tool call
 per turn, until it produces a final answer.
 
-The LLM runs locally via an **OpenAI-compatible server** (`mlx_lm.server`,
-Apple Silicon). Embeddings run **in-process** via HuggingFace
-sentence-transformers. No cloud APIs, no Ollama.
+The LLM runs locally behind an **OpenAI-compatible server**: `mlx_lm.server`
+on Apple Silicon, **vLLM** on Linux + NVIDIA. Embeddings run **in-process** via
+HuggingFace sentence-transformers. No cloud APIs, no Ollama.
 
 ## Prerequisites
+
+**Apple Silicon (MLX)**
 
 - **Apple Silicon Mac** (M1/M2/M3/M4/M5) with ~16 GB unified memory
 - **Python 3.10+**
 - **`mlx-lm >= 0.31`** (older releases don't support the `qwen3_5` architecture)
 
+**Linux + NVIDIA GPU (vLLM)**
+
+- **Linux** (native Windows is not supported; WSL2 works), **Python 3.11–3.14** for the server
+- **NVIDIA GPU with compute capability ≥ 7.5** (T4, RTX 20xx and newer), 16 GB VRAM for the default 4-bit load
+- **NVIDIA driver ≥ 580** for current vLLM (CUDA 13 wheels); ≥ 570 if you pin vLLM 0.32.0, the last CUDA 12.9 build. No host CUDA toolkit needed — the wheel ships its own runtime
+- vLLM installs into its **own** env (`.venv-vllm`): it pins an exact torch build and would fight sentence-transformers in the agent env
+
 ## Quick Start
 
 ```bash
-# 1. Install Python dependencies
-pip install -r requirements.txt
+# 1. Install everything (agent deps + the right LLM server for this machine)
+bash scripts/setup.sh
 
-# 2. Install / upgrade mlx-lm (the model needs a recent version)
-pip install --upgrade mlx-lm
+# 2. Start the LLM server (first run downloads the model)
+bash scripts/serve.sh
 
-# 3. Start the LLM server (downloads the model on first run, ~5 GB)
-mlx_lm.server \
-  --model "Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit" \
-  --port 8080
-
-# 4. In another terminal, run the agent
+# 3. In another terminal, run the agent
 python -m research_agent
 ```
+
+`setup.sh` and `serve.sh` pick the backend the same way `config.py` does:
+`mlx` on macOS arm64, `vllm` everywhere else. Override with `LLM_BACKEND=mlx|vllm`.
+
+What each server runs:
+
+| Backend | Model | Notes |
+|---|---|---|
+| `mlx` | `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` | ~5 GB, MLX-only format |
+| `vllm` | `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` | ~19 GB of BF16 weights, loaded 4-bit (`--quantization bitsandbytes`) to fit 16 GB, `--max-model-len 32768` |
 
 > **Note:** the server binds the port immediately and loads the weights lazily
 > on the first request — silence after "Download complete" means it's ready,
@@ -92,6 +106,16 @@ user query
   single-JSON tool call (`_extract_json_object` tolerates code fences).
 - **Bad args / unknown tools** are caught and fed back to the model as the
   tool result; empty model output gets one nudge retry.
+- **Topic routing** (`research_agent/sources.py` + `data/topic_sources.json`) —
+  the query is matched against topic keywords, and the matching domains are
+  named in the system prompt and fetched first. Adding a topic is a data edit.
+- **Page-level retrieval** (`research_agent/retrieve.py`) — auto-fetched pages
+  are chunked and embedded, and only the `RETRIEVE_TOP_K` passages closest to
+  the query go into the prompt. Full page text stays in `steps`.
+- **Code sandbox** (`research_agent/tools/code_sandbox.py`) — off by default.
+  `SANDBOX_ENABLED=1` adds a `run_python` tool that runs snippets with no
+  network and writes confined to a temp dir. It refuses to run when no
+  isolation wrapper (`sandbox-exec` on macOS, `unshare` on Linux) is available.
 
 ## Tech Stack
 
@@ -99,12 +123,13 @@ user query
 |---|---|
 | Agent loop | Custom tool-calling loop (`agent.py`), no framework |
 | Tool registry | `@tool` decorator + auto-discovery (`research_agent/tools/`) |
-| LLM | `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` via `mlx_lm.server` (OpenAI-compatible) |
+| LLM | `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX) or `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` (vLLM, 4-bit load) |
+| LLM server | `mlx_lm.server` on Apple Silicon, `vllm serve` on Linux + NVIDIA — both OpenAI-compatible |
 | LLM client | `langchain_openai.ChatOpenAI` pointed at the local server |
 | Embeddings | `sentence-transformers/all-MiniLM-L6-v2` in-process via `langchain_huggingface` (384d) |
 | Vector DB | Chroma (persisted to `./advanced_memory/`) |
 | Search | DuckDuckGo (`ddgs`) |
-| Fetch | `trafilatura` (clean markdown) |
+| Fetch | `trafilatura` (clean markdown, tables) + `pypdf` for PDFs |
 | Tracing | LangSmith (optional) |
 
 ## Configuration
@@ -113,10 +138,16 @@ Edit `.env` directly. Key settings:
 
 ```bash
 # LLM (OpenAI-compatible server)
-LLM_MODEL=Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit
+# Leave LLM_MODEL unset to auto-pick per backend; pin it to override.
+# LLM_MODEL=Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash
+LLM_BACKEND=mlx               # mlx | vllm; auto-detected when unset
 LLM_BASE_URL=http://localhost:8080/v1
 LLM_API_KEY=not-needed
 LLM_TIMEOUT=180               # seconds; LLM request timeout
+
+# vLLM only (read by scripts/serve.sh)
+LLM_QUANTIZATION=bitsandbytes # 4-bit load; use awq/fp8 with a matching checkpoint
+LLM_MAX_MODEL_LEN=32768       # served context window; also drives LLM_NUM_CTX
 
 # Embeddings (in-process)
 EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
@@ -142,6 +173,15 @@ PREFERRED_DOMAINS=arxiv.org,nature.com,docs.python.org
 MEMORY_DIR=advanced_memory
 CHUNK_SIZE=1000
 MEMORY_SIMILARITY_THRESHOLD=0.35
+
+# Page-level retrieval (0 disables and appends raw page text)
+RETRIEVE_TOP_K=8
+
+# Code sandbox tool (off by default; read the note in the README first)
+SANDBOX_ENABLED=0
+SANDBOX_TIMEOUT=10
+SANDBOX_MAX_OUTPUT_CHARS=4000
+SANDBOX_MEMORY_MB=1024
 ```
 
 ### LangSmith Tracing (optional)
@@ -166,6 +206,10 @@ LANGCHAIN_PROJECT=tiny-deep-researcher
 > The model's native context is 262K (256K). Even the full window fits
 > comfortably on a 16 GB Mac, so there's no need to cap context.
 
+> **NVIDIA, 16 GB card:** the BF16 weights are ~19 GB, so vLLM loads them 4-bit
+> (~6–7 GB) and serves a 32K window. Raise `LLM_MAX_MODEL_LEN` only if the card
+> has room for the KV cache; drop the 4-bit load if you have ≥ 24 GB.
+
 > **Performance:** this 4-bit 9B is much lighter and faster than the old 27B
 > 2-bit, but multi-page research runs still take a while — that's the model,
 > not the pipeline.
@@ -175,7 +219,7 @@ LANGCHAIN_PROJECT=tiny-deep-researcher
 ```
 tiny-deep-researcher/
 ├── HLD.md                  # High-Level Design document
-├── handoff.md              # Project handoff reference
+├── AGENTS.md               # Agent guide / project reference
 ├── README.md               # This file
 ├── requirements.txt
 ├── .env                    # Configuration (edit directly)
@@ -188,12 +232,17 @@ tiny-deep-researcher/
 │   ├── llm.py              # system prompt + tool-call parsing
 │   ├── memory.py           # Chroma add/query, ConversationMemory
 │   ├── logutil.py          # colors, previews, per-step tool-call logging
+│   ├── sources.py          # topic → source routing
+│   ├── retrieve.py         # page-level passage retrieval
+│   ├── data/
+│   │   └── topic_sources.json  # topic keywords + preferred domains
 │   ├── tools/
 │   │   ├── __init__.py     # @tool registry, auto-discovery, catalog, init_tools
 │   │   ├── base.py         # original factories + helpers (was tools.py)
 │   │   ├── web_search.py   # web_search tool (DuckDuckGo)
 │   │   ├── fetch_page.py   # fetch_page tool (trafilatura)
 │   │   ├── fetch_pages.py  # fetch_pages tool (parallel fetch)
+│   │   ├── code_sandbox.py # run_python tool (opt-in, SANDBOX_ENABLED=1)
 │   │   ├── memory_tools.py # recall_memory / remember tools
 │   │   └── finalize.py     # final_answer tool + sentinel
 │   └── cli.py              # Interactive REPL

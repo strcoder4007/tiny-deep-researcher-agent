@@ -1,4 +1,4 @@
-# Handoff Document — tiny-deep-researcher
+# Agent Guide — tiny-deep-researcher
 
 ## Project Overview
 
@@ -12,11 +12,14 @@ auto-discovery; factories/helpers in `tools/base.py`). **No LangGraph.** The
 old LangGraph research pipeline (`nodes.py` / `graph.py` / `state.py`) has
 been **removed**; HLD.md §1–§13 preserves it as design history.
 
-**Target hardware:** Apple Silicon Mac with ~16 GB unified memory.
+**Target hardware:** Apple Silicon Mac with ~16 GB unified memory (`mlx_lm.server`),
+or a Linux box with an NVIDIA GPU of 16 GB+ VRAM (`vllm serve`). The agent code
+is backend-agnostic; only the default model and `scripts/serve.sh` differ.
 
 **Core models (configurable via `.env`):**
 - LLM: `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` served by `mlx_lm.server`
-  (OpenAI-compatible `/v1` on `localhost:8080`). Chat model only.
+  on Apple Silicon; `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` served by vLLM
+  (4-bit load) on NVIDIA. Chat model only.
 - Embeddings: `sentence-transformers/all-MiniLM-L6-v2` in-process (384d).
 
 ---
@@ -27,7 +30,7 @@ been **removed**; HLD.md §1–§13 preserves it as design history.
 |---|---|
 | Agent loop | Custom tool-calling loop (`agent.py`); no framework |
 | Tool registry | `@tool` decorator + auto-discovery (`research_agent/tools/`) |
-| LLM | `mlx_lm.server` (OpenAI-compatible), client is `langchain_openai.ChatOpenAI` |
+| LLM | `mlx_lm.server` (Apple Silicon) or `vllm serve` (Linux + NVIDIA), both OpenAI-compatible; client is `langchain_openai.ChatOpenAI` |
 | Embeddings | `langchain_huggingface.HuggingFaceEmbeddings` (in-process) |
 | Vector DB | Chroma (persisted to `./advanced_memory/`) |
 | Text splitting | `RecursiveCharacterTextSplitter` (chunk=1000, overlap=100) |
@@ -43,7 +46,7 @@ been **removed**; HLD.md §1–§13 preserves it as design history.
 ```
 tiny-deep-researcher/
 ├── HLD.md                  # High-Level Design (§14 documents the current loop)
-├── handoff.md              # This file
+├── AGENTS.md               # This file
 ├── README.md               # User-facing readme
 ├── requirements.txt
 ├── .env                    # Configuration (edit directly)
@@ -56,18 +59,24 @@ tiny-deep-researcher/
 │   ├── llm.py              # system prompt + tool-call parsing
 │   ├── memory.py           # Chroma add/query, ConversationMemory
 │   ├── logutil.py          # colors, previews, per-step tool-call logging
-│   ├── cli.py              # Interactive REPL, saves answer to reports/
+│   ├── memtrack.py         # per-step timing/memory footer
+│   ├── sources.py          # topic → source routing
+│   ├── retrieve.py         # page-level passage retrieval
+│   ├── data/topic_sources.json  # topic keywords + preferred domains
+│   ├── cli.py              # Interactive REPL
 │   └── tools/
 │       ├── __init__.py     # @tool registry, auto-discovery, catalog, init_tools
 │       ├── base.py         # factories + helpers (was tools.py)
-│       ├── web_search.py   # web_search tool (DuckDuckGo)
+│       ├── web_search.py   # web_search / web_search_batch tools (DuckDuckGo)
 │       ├── fetch_page.py   # fetch_page tool (trafilatura)
+│       ├── fetch_pages.py  # fetch_pages tool (parallel fetch)
+│       ├── code_sandbox.py # run_python tool (opt-in, SANDBOX_ENABLED=1)
 │       ├── memory_tools.py # recall_memory / remember tools
 │       └── finalize.py     # final_answer tool + sentinel
 │
 └── scripts/
-    ├── setup.sh            # pip install helper
-    └── serve.sh            # Launch mlx_lm.server
+    ├── setup.sh            # pip install helper (agent deps + LLM server)
+    └── serve.sh            # Launch mlx_lm.server or vLLM
 ```
 
 ---
@@ -75,30 +84,32 @@ tiny-deep-researcher/
 ## Agent Loop (`agent.py: run()`)
 
 1. `messages = [system(build_system_prompt(catalog)), user(query)]`.
-2. For `step` in `1..MAX_AGENT_STEPS` (default 12):
-   - `text, call = llm.chat(messages, llm)`.
+2. For `step` in `1..MAX_AGENT_STEPS` (default 6):
+   - `text, calls, info = llm.chat(messages, tools.llm)`.
    - Empty output → append the nudge (`config.AGENT_NUDGE`) and retry once;
      still empty → stop with an error.
    - No tool call → `text` is the final answer; stop.
-   - Tool call → look up `TOOL_REGISTRY`; execute with `**args`. `TypeError`
-     (bad args) and other exceptions are caught and fed back to the model as
-     the tool result. `final_answer` (or its sentinel) ends the loop.
+   - Tool calls → look up `TOOL_REGISTRY` and execute **all** of them in
+     parallel with `**args`. `TypeError` (bad args) and other exceptions are
+     caught and fed back to the model as the tool result. `final_answer` (or
+     its sentinel) ends the loop.
 3. Per-step logging via `logutil.tool_step`: `step N | tool=<name> | preview`.
    After any `web_search`, the top `AUTO_FETCH_TOP_N` URLs per search are
    fetched automatically in parallel (no extra model call) and appended as
    tool results — the fast research path is: batched searches → auto-fetch →
    final answer (~2 LLM calls).
-4. Returns `{query, answer, steps, errors}`.
+4. Returns `{query, answer, steps, errors, streamed}`.
 
 ### Tool-call format
 
-Robust for a weak 2-bit local model. The system prompt instructs: to use a
-tool, reply with ONLY a JSON block; ONE tool call per turn:
+Robust for a weak local model. The system prompt instructs: to use a
+tool, reply with ONLY a JSON block; one tool call per turn:
 
     ```json
     {"tool": "<name>", "args": {"<arg>": <value>}}
     ```
 
+A JSON array of such blocks is also accepted and runs them in parallel.
 Any other reply is treated as the final answer. Parsing reuses
 `_extract_json_object` (tolerates code fences / surrounding prose).
 
@@ -111,12 +122,15 @@ Submodules are auto-imported on package import; no other wiring. Shared
 
 ---
 
-## LLM Server (mlx_lm.server)
+## LLM Server (mlx_lm.server / vLLM)
+
+`bash scripts/setup.sh` installs the agent deps plus the server for this
+machine; `bash scripts/serve.sh` starts it. Both pick the backend the same way
+`config.py` does: `mlx` on macOS arm64, `vllm` elsewhere. `LLM_BACKEND` overrides.
+
+**Apple Silicon (MLX)**
 
 ```bash
-pip install -r requirements.txt
-pip install --upgrade mlx-lm   # needs >= 0.31 for the qwen3_5 architecture
-
 mlx_lm.server \
   --model "Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit" \
   --port 8080
@@ -130,6 +144,23 @@ mlx_lm.server \
   been dropped from the launch command.
 - The model's native 262K context comes from its `config.json`; there is no
   server flag for it.
+
+**Linux + NVIDIA (vLLM)**
+
+```bash
+vllm serve "Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash" \
+  --host 127.0.0.1 --port 8080 \
+  --quantization bitsandbytes \
+  --max-model-len 32768
+```
+
+- **Needs:** Linux (WSL2 ok), Python 3.11–3.14, GPU compute capability ≥ 7.5,
+  NVIDIA driver ≥ 580 (≥ 570 with vLLM 0.32.0). No host CUDA toolkit.
+- **Own env:** vLLM pins its own torch, so `setup.sh` puts it in `.venv-vllm`.
+- **Model:** the MLX repo cannot be loaded here; the BF16 repo is ~19 GB and is
+  loaded 4-bit to fit 16 GB VRAM.
+- **Context:** `--max-model-len` (`LLM_MAX_MODEL_LEN`) also feeds `LLM_NUM_CTX`,
+  so the agent's compression trigger matches the served window.
 
 ---
 
@@ -148,9 +179,12 @@ mlx_lm.server \
 ## Configuration
 
 All env-read constants live in `config.py`; edit `.env` directly. Key keys:
-`LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_TIMEOUT`, `EMBED_MODEL`,
+`LLM_BACKEND`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_TIMEOUT`,
+`LLM_MAX_MODEL_LEN`, `EMBED_MODEL`,
 `SEARCH_RESULTS_PER_QUERY`, `REQUEST_TIMEOUT`, `MAX_PAGE_CHARS`,
-`MAX_AGENT_STEPS`, `MEMORY_DIR`, `MEMORY_TOP_K`,
+`MAX_AGENT_STEPS`, `RESEARCH_ROUND_LIMIT`, `AUTO_FETCH_TOP_N`,
+`AUTO_FETCH_SKIP_DOMAINS`, `PREFERRED_DOMAINS`, `RETRIEVE_TOP_K`,
+`SANDBOX_ENABLED`, `SANDBOX_TIMEOUT`, `MEMORY_DIR`, `MEMORY_TOP_K`,
 `MEMORY_SIMILARITY_THRESHOLD`, `MEMORY_MIN_CHARS`, `CHUNK_SIZE`,
 `CHUNK_OVERLAP`. Optional LangSmith: `LANGCHAIN_TRACING_V2`,
 `LANGCHAIN_API_KEY`, `LANGCHAIN_PROJECT`.

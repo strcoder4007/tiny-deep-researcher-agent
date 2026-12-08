@@ -1,0 +1,70 @@
+{
+  "topics": [
+    {
+      "name": "academic research",
+      "keywords": ["paper", "papers", "study", "studies", "literature", "arxiv", "peer-reviewed", "citation", "journal", "conference", "ablation", "preprint"],
+      "domains": ["arxiv.org", "openreview.net", "aclanthology.org", "semanticscholar.org", "nature.com", "science.org", "pnas.org", "cell.com"],
+      "hint": "Prefer peer-reviewed papers and preprints over blog summaries, and cite the paper itself."
+    },
+    {
+      "name": "medicine and health",
+      "keywords": ["health", "medical", "medicine", "symptom", "symptoms", "treatment", "drug", "dosage", "vaccine", "clinical", "disease", "nutrition", "diet", "therapy"],
+      "domains": ["pubmed.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov", "cdc.gov", "nih.gov", "who.int", "fda.gov", "mayoclinic.org", "medlineplus.gov"],
+      "hint": "Prefer clinical and public-health sources, date every claim, and say when the evidence is preliminary."
+    },
+    {
+      "name": "software and APIs",
+      "keywords": ["python", "javascript", "typescript", "rust", "golang", "api", "library", "framework", "error", "exception", "traceback", "install", "compile", "syntax", "documentation", "sdk", "cli", "deprecated"],
+      "domains": ["docs.python.org", "developer.mozilla.org", "go.dev", "doc.rust-lang.org", "kubernetes.io", "docker.com", "github.com", "pypi.org", "npmjs.com"],
+      "hint": "Prefer official documentation and release notes, and state which version the answer applies to."
+    },
+    {
+      "name": "AI models and ML tooling",
+      "keywords": ["llm", "language model", "transformer", "fine-tune", "finetune", "quantization", "inference", "vllm", "mlx", "embedding", "rag", "agent", "gguf", "lora", "context window", "tokens"],
+      "domains": ["huggingface.co", "arxiv.org", "docs.vllm.ai", "pytorch.org", "openreview.net", "github.com"],
+      "hint": "Prefer model cards, official docs and papers, and name the exact model version and quantization."
+    },
+    {
+      "name": "hardware and benchmarks",
+      "keywords": ["gpu", "cpu", "motherboard", "ram", "ssd", "psu", "cooling", "workstation", "laptop", "vram", "benchmark", "fps", "spec", "specs", "tflops", "nvidia", "amd", "intel", "apple silicon"],
+      "domains": ["techpowerup.com", "tomshardware.com", "anandtech.com", "arstechnica.com", "notebookcheck.net", "nvidia.com", "amd.com", "intel.com"],
+      "hint": "Separate manufacturer specs from measured performance, and say what was tested and how."
+    },
+    {
+      "name": "finance and economics",
+      "keywords": ["stock", "market", "earnings", "revenue", "valuation", "gdp", "inflation", "interest rate", "crypto", "bitcoin", "investment", "portfolio", "economy", "quarterly", "margin"],
+      "domains": ["sec.gov", "federalreserve.gov", "fred.stlouisfed.org", "worldbank.org", "imf.org", "reuters.com", "tradingeconomics.com"],
+      "hint": "Prefer filings and official statistics over commentary, and date every figure."
+    },
+    {
+      "name": "current news",
+      "keywords": ["latest", "news", "today", "this week", "breaking", "announced", "election", "resigned", "launched", "scandal", "protest", "war"],
+      "domains": ["reuters.com", "apnews.com", "bbc.com", "theguardian.com", "aljazeera.com", "nytimes.com"],
+      "hint": "Prefer wire services and primary statements, check the publication date, and flag conflicting reports."
+    },
+    {
+      "name": "law and regulation",
+      "keywords": ["law", "legal", "regulation", "compliance", "gdpr", "court", "ruling", "lawsuit", "statute", "patent", "license", "terms of service", "privacy policy", "antitrust"],
+      "domains": ["law.cornell.edu", "eur-lex.europa.eu", "sec.gov", "ftc.gov", "courtlistener.com", "supremecourt.gov"],
+      "hint": "Prefer the statute, regulation or filing itself, and state the jurisdiction and date."
+    },
+    {
+      "name": "security",
+      "keywords": ["vulnerability", "cve", "exploit", "malware", "ransomware", "breach", "patch", "advisory", "phishing", "zero-day", "backdoor"],
+      "domains": ["nvd.nist.gov", "cisa.gov", "owasp.org", "krebsonsecurity.com", "schneier.com", "github.com"],
+      "hint": "Prefer vendor advisories and CVE records, and note severity and whether a patch exists."
+    },
+    {
+      "name": "government data and statistics",
+      "keywords": ["census", "population", "statistics", "survey", "unemployment", "emissions", "energy", "budget", "deficit", "trade", "climate"],
+      "domains": ["census.gov", "data.gov", "bls.gov", "bea.gov", "cbo.gov", "noaa.gov", "eia.gov", "ourworldindata.org", "worldbank.org"],
+      "hint": "Prefer the publishing agency's own data and give the year each figure covers."
+    },
+    {
+      "name": "buying guides and comparisons",
+      "keywords": ["best", "review", "reviews", "buy", "buying", "price", "cheap", "worth it", "recommend", "recommendation", "comparison", "alternative", "versus"],
+      "domains": ["wirecutter.com", "rtings.com", "consumerreports.org", "pcmag.com", "cnet.com", "tomshardware.com"],
+      "hint": "Compare at least three options with prices and dates, and separate independent tests from sponsored picks."
+    }
+  ]
+}

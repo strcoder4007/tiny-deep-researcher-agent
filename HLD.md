@@ -97,15 +97,16 @@ Unlike the original sub-agent design, there are **no** `Annotated[..., operator.
 | Property | Value |
 |---|---|
 | Client | `langchain_openai.ChatOpenAI` (OpenAI-compatible) |
-| Server | `mlx_lm.server` serving a local HF model (no Ollama) |
-| Model | `.env`: `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` |
+| Server | `mlx_lm.server` on Apple Silicon, `vllm serve` on Linux + NVIDIA (both OpenAI-compatible) |
+| Model | `.env`: `LLM_MODEL`, default per backend — `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX) or `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` (vLLM, 4-bit load) |
+| Backend | `.env`: `LLM_BACKEND` (`mlx` \| `vllm`), auto-detected from the platform |
 | Base URL | `.env`: `LLM_BASE_URL` (default `http://localhost:8080/v1`) |
-| Context window | native 262K from model `config.json` |
-| Embeddings | Local in-process `langchain_huggingface.HuggingFaceEmbeddings` (`.env`: `EMBED_MODEL`, default `sentence-transformers/all-MiniLM-L6-v2`) |
+| Context window | MLX: native 262K from the model `config.json`. vLLM: `LLM_MAX_MODEL_LEN` (default 32768), which also sets `LLM_NUM_CTX` |
+| Embeddings | Local in-process `langchain_huggingface.HuggingFaceEmbeddings` (`.env`: `EMBED_MODEL`, default `sentence-transformers/all-MiniLM-L6-v2`) — CPU or CUDA, no change needed |
 | Streaming | `llm.chat()` uses `ChatOpenAI.stream()` for real-time token output |
 | Caching | `CachingEmbeddings` wrapper avoids redundant embedding computation |
 
-`create_llm()` in `tools/base.py` instantiates `ChatOpenAI` against `LLM_BASE_URL` with `max_retries=2`. Embeddings are cached in-process via `CachingEmbeddings`.
+`create_llm()` in `tools/base.py` instantiates `ChatOpenAI` against `LLM_BASE_URL` with `max_retries=2`. Embeddings are cached in-process via `CachingEmbeddings`. The agent code is backend-agnostic: the backend only decides the default model and how `scripts/serve.sh` starts the server.
 
 ### 4.2 Search: DuckDuckGo (`ddgs`)
 
@@ -189,15 +190,17 @@ User query
 
 ---
 
-## 7. LLM Server Integration (mlx_lm.server)
+## 7. LLM Server Integration (mlx_lm.server / vLLM)
 
-### Setup
+Both backends speak the OpenAI `/v1` protocol, so the agent is unchanged.
+`config.py` picks the backend and its default model; `scripts/serve.sh` starts
+the matching server. `LLM_BACKEND=mlx|vllm` overrides the detection.
+
+### Apple Silicon — `mlx_lm.server`
 
 ```bash
-pip install -r requirements.txt
-mlx_lm.server \
-  --model "Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit" \
-  --port 8080
+bash scripts/setup.sh     # agent deps + mlx-lm >= 0.31
+bash scripts/serve.sh     # mlx_lm.server --model <MLX repo> --port 8080
 ```
 
 The server speaks the OpenAI `/v1` protocol at `http://localhost:8080/v1`. `config.py` points `ChatOpenAI` at `LLM_BASE_URL`. Embeddings run in-process (no server) via `langchain_huggingface.HuggingFaceEmbeddings`.
@@ -209,6 +212,36 @@ The server speaks the OpenAI `/v1` protocol at `http://localhost:8080/v1`. `conf
 > **Context window:** the 262K context is native to this model (read from its `config.json`), so there is no `--max-context` flag — `mlx_lm.server` uses the model's own context length.
 
 > **Requires `mlx-lm >= 0.31`** (the `qwen3_5` architecture in this model is unsupported by older releases; upgrade with `pip install --upgrade mlx-lm`).
+
+### Linux + NVIDIA — `vllm serve`
+
+```bash
+bash scripts/setup.sh     # agent deps + vLLM in .venv-vllm
+bash scripts/serve.sh     # vllm serve <BF16 repo> --quantization bitsandbytes --max-model-len 32768
+```
+
+| Requirement | Value |
+|---|---|
+| OS | Linux (WSL2 works; no native Windows) |
+| Python | 3.11–3.14 for the server |
+| GPU | compute capability ≥ 7.5 (T4, RTX 20xx and newer) |
+| Driver | ≥ 580 for current vLLM (CUDA 13 wheels); ≥ 570 with vLLM 0.32.0 (last CUDA 12.9 build) |
+| Host CUDA toolkit | not needed — the wheel ships its own runtime; an old driver fails at the first request with `CUBLAS_STATUS_NOT_INITIALIZED` |
+| Model | `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` (BF16 safetensors, ~19 GB) — the MLX repo cannot be loaded here |
+| VRAM | 16 GB with the default 4-bit load; drop `--quantization` on ≥ 24 GB cards |
+
+> **Separate env.** vLLM pins an exact torch build, so `setup.sh` installs it into
+> `.venv-vllm` instead of the agent env; `serve.sh` prefers `.venv-vllm/bin/vllm`.
+
+> **Context window:** vLLM reserves KV cache from what is left after the weights,
+> so `serve.sh` passes `--max-model-len` (`LLM_MAX_MODEL_LEN`, default 32768).
+> `config.py` reads the same value into `LLM_NUM_CTX`, which drives the agent's
+> context bar and its compression trigger — otherwise the agent would assume a
+> 262K window and send prompts the server rejects.
+
+> **bitsandbytes** needs the out-of-tree plugin (`vllm-bnb-plugin`); `setup.sh`
+> installs it together with vLLM. It works on every NVIDIA generation from Volta
+> up, unlike FP8 (Ada/Hopper only).
 
 ### Memory Budget (Mac Unified Memory, 4-bit KV cache, approximate)
 
@@ -285,7 +318,7 @@ LANGCHAIN_PROJECT=tiny-deep-researcher
 ```
 tiny-deep-researcher/
 ├── HLD.md                  # This document
-├── handoff.md              # Project handoff reference
+├── AGENTS.md               # Agent guide / project reference
 ├── README.md               # User-facing readme
 ├── requirements.txt
 ├── .env                    # Configuration (edit directly)
@@ -551,6 +584,8 @@ flowchart LR
         agent --> llm["llm.py — system prompt, tool-call parsing"]
         agent --> reg["tools/__init__.py — @tool registry"]
         agent --> mem["memory.py — Chroma + ConversationMemory"]
+        agent --> src["sources.py + data/topic_sources.json — topic routing"]
+        agent --> ret["retrieve.py — page-level retrieval"]
         agent --> log["logutil.py + memtrack.py — logs, step boxes"]
         cfg["config.py — env constants"]
         cfg -.-> agent
@@ -559,6 +594,7 @@ flowchart LR
         reg --> fp["fetch_page.py"]
         reg --> mt["memory_tools.py"]
         reg --> fa["finalize.py"]
+        reg --> cs["code_sandbox.py (opt-in)"]
         ws --> base["tools/base.py — factories, DDG, fetch, JSON helpers"]
         fp --> base
         mt --> mem
@@ -566,7 +602,7 @@ flowchart LR
     base --> ddg[("DuckDuckGo (ddgs)")]
     base --> web[("Web pages (urllib + trafilatura)")]
     base --> hf[("MiniLM embeddings, in-process")]
-    llm --> srv[("mlx_lm.server :8080 /v1")]
+    llm --> srv[("LLM server :8080 — mlx_lm.server or vLLM")]
     mem --> chroma[("./advanced_memory (Chroma)")]
 ```
 
@@ -579,7 +615,7 @@ sequenceDiagram
     participant CLI as cli.py
     participant A as agent.run()
     participant L as llm.chat()
-    participant S as mlx_lm.server
+    participant S as LLM server
     participant T as TOOL_REGISTRY
     participant D as DuckDuckGo
     participant W as Web pages
@@ -697,3 +733,28 @@ flowchart TD
     comp -->|yes| sum["LLM summarizes the old messages into one message"]
     sum --> bounded(["history stays bounded"])
 ```
+
+### 14.10 Quality add-ons
+
+Three additions that raise answer quality on a small model.
+
+- **Topic routing** (`sources.py` + `data/topic_sources.json`) — the query is
+  matched against topic keywords (word-boundary regex, no LLM call). The top
+  two topics are named in the system prompt with their preferred domains, and
+  `agent.py` sorts auto-fetch by them before `PREFERRED_DOMAINS`. Ties break by
+  the order of the data file, so priority is set in data, not code.
+- **Page-level retrieval** (`retrieve.py`) — auto-fetched pages are chunked
+  with the shared splitter, embedded in-process, and only the
+  `RETRIEVE_TOP_K` passages closest to the query are appended to the messages.
+  Full page text stays in `steps`. Falls back to the truncated page when
+  retrieval is disabled or the embedder fails.
+- **Code sandbox** (`tools/code_sandbox.py`) — `SANDBOX_ENABLED=1` registers a
+  `run_python` tool. It runs the snippet in a temp dir behind `sandbox-exec`
+  (macOS: no network, writes only inside the temp dir) or `unshare -rn`
+  (Linux: no network), with CPU/memory/file-size limits applied in the child
+  and a hard timeout. It refuses to run when no wrapper exists rather than
+  running unisolated. Off by default because fetched pages can instruct the
+  model to run code.
+
+Fetching also keeps table content (`include_tables=True`) and routes PDF
+responses to `pypdf`, so spec sheets and papers no longer extract as empty.
