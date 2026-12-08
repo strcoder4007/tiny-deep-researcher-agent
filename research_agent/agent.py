@@ -6,6 +6,7 @@ final answer.  Multiple tool calls in a single turn are executed in parallel.
 """
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import time
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langsmith import traceable
 
 from . import config, llm, logutil, memtrack, memory, retrieve, sources
 from .memory import ConversationMemory
@@ -279,6 +281,30 @@ def _execute_tool(
         return name, {"error": f"{type(exc).__name__}: {exc}"}, [f"step {step}: {name} failed: {exc}"], time.perf_counter() - started
 
 
+def _slim_outputs(outputs: Dict[str, Any]) -> Dict[str, Any]:
+    """Trim page text out of what is sent to LangSmith.
+
+    ``steps`` holds the full body of every fetched page, which would make one
+    trace hundreds of KB. The caller still gets the full result back; only the
+    traced copy is reduced to a per-step preview.
+    """
+    result = outputs.get("output") if isinstance(outputs, dict) else None
+    if not isinstance(result, dict) or "steps" not in result:
+        return outputs
+    slim = {key: value for key, value in result.items() if key != "steps"}
+    slim["steps"] = [
+        {
+            "step": step.get("step"),
+            "tool": step.get("tool"),
+            "args": step.get("args"),
+            "result": _preview(step.get("result"))[:500],
+        }
+        for step in result.get("steps", [])
+    ]
+    return {**outputs, "output": slim}
+
+
+@traceable(run_type="chain", name="agent.run", process_outputs=_slim_outputs)
 def run(
     query: str,
     tools: Optional[ResearchTools] = None,
@@ -423,7 +449,16 @@ def run(
         tool_batch_started = time.perf_counter()
         with ThreadPoolExecutor(max_workers=min(len(calls), config.FETCH_CONCURRENCY)) as executor:
             futures = [
-                executor.submit(_execute_tool, call["tool"], call["args"], step)
+                # Each submit gets its own context copy: tracing context lives
+                # in contextvars, which a worker thread does not inherit, and
+                # one Context cannot be entered by two threads at once.
+                executor.submit(
+                    contextvars.copy_context().run,
+                    _execute_tool,
+                    call["tool"],
+                    call["args"],
+                    step,
+                )
                 for call in calls
             ]
             executed = [future.result() for future in futures]
@@ -527,7 +562,10 @@ def run(
                     max_workers=min(len(auto_urls), config.FETCH_CONCURRENCY)
                 )
                 fetch_futures = {
-                    executor.submit(fetch_fn["fn"], url): url for url in auto_urls
+                    executor.submit(
+                        contextvars.copy_context().run, fetch_fn["fn"], url
+                    ): url
+                    for url in auto_urls
                 }
                 try:
                     for future, url in fetch_futures.items():

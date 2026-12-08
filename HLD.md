@@ -351,7 +351,22 @@ tiny-deep-researcher/
 
 ## 10. Streaming & Observability
 
-`AdvancedResearchAgent.research()` streams graph events synchronously and logs per-node timing + summary (results/fetched/facts/memory/sources/errors counts). When `LANGCHAIN_TRACING_V2=true`, nodes and LLM calls are traced via LangSmith.
+`llm.chat()` streams the final answer live (suppressed for structured output).
+`agent.run()` logs per-step tool lines, a `memtrack` footer and a run summary,
+and mirrors everything to `logs/run_<sha1(query)[:10]>.log`.
+
+**LangSmith tracing** (opt-in via env, see §14.11):
+
+- `run()` carries `@traceable(run_type="chain", name="agent.run")`, so LLM spans
+  and tool spans nest under one trace per query.
+- Tool batches and the auto-fetch wave are submitted through
+  `contextvars.copy_context().run(...)`. Tracing context lives in contextvars,
+  which worker threads do not inherit, so a plain `executor.submit(fn)` would
+  make every parallel tool call its own root trace.
+- `process_outputs=_slim_outputs` trims page bodies out of the traced copy; the
+  caller still receives the full `steps`.
+- `cli.py` passes `langsmith_extra={"metadata": {"thread_id": ...}}` so a REPL
+  session groups into one LangSmith thread.
 
 ---
 
@@ -758,3 +773,24 @@ Three additions that raise answer quality on a small model.
 
 Fetching also keeps table content (`include_tables=True`) and routes PDF
 responses to `pypdf`, so spec sheets and papers no longer extract as empty.
+
+### 14.11 LangSmith setup
+
+Tracing is off until the environment names a destination:
+
+```bash
+export LANGSMITH_TRACING=true
+export LANGSMITH_API_KEY=<key>
+export LANGSMITH_AGENT_ID=<agent identifier from the UI>
+export LANGSMITH_AGENT_ENVIRONMENT=local
+```
+
+Both agent variables are required; with only one the SDK warns and sends
+nothing. The installed `langsmith` (0.9.8) predates the current env-var names,
+so upgrade with `pip install -U langsmith` before relying on them. Traces are
+posted from a background thread, so a CLI that exits immediately can drop the
+last run — call `wait_for_all_tracers()` before exit or set
+`LANGCHAIN_CALLBACKS_BACKGROUND=false`.
+
+> Traced runs include the query and the text of fetched pages. Use
+> `LANGSMITH_ENDPOINT` for a self-hosted or regional endpoint if that matters.

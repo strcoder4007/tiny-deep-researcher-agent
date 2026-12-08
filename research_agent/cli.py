@@ -12,6 +12,7 @@ except Exception:
 from . import logutil
 from .agent import run
 from .memory import ConversationMemory
+from langsmith import uuid7
 
 
 EXAMPLE_QUERIES = [
@@ -37,6 +38,9 @@ def _choose_query() -> str:
 
 def main() -> int:
     history = ConversationMemory()
+    # One thread per REPL session, so LangSmith groups every turn of this
+    # conversation together. Harmless when tracing is off.
+    thread_id = str(uuid7())
     print(logutil.header("Tiny Deep Researcher"))
     print(logutil.dim("  conversational mode — type 'quit' to exit"))
     print(logutil.separator())
@@ -54,7 +58,12 @@ def main() -> int:
             print(logutil.dim("Goodbye."))
             return 0
         turn += 1
-        result = run(query=query, verbose=True, history=history)
+        result = run(
+            query=query,
+            verbose=True,
+            history=history,
+            langsmith_extra={"metadata": {"thread_id": thread_id}},
+        )
         report = result.get("answer", "")
         if not result.get("streamed"):
             # Streamed answers were already printed live during the run.
