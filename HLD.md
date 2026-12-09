@@ -435,6 +435,7 @@ Current-loop items (details in §13.15+; legacy-pipeline items §13.1–§13.14 
 | Done | S2: URL fetch cache + negative cache | ✅ |
 | Done | S3: adaptive fetch waves | ✅ |
 | Done | S4: streaming final answer (opt-in) | ✅ |
+| Done | S5: DDG search retry-with-backoff across backends (§13.17) | ✅ |
 | Done | S6: prompt-prefix stability + TTFT metric | ✅ |
 | Done | Q4: cross-source reconciliation in synthesis prompt | ✅ |
 | Done | C1: context compression for long runs | ✅ |

@@ -205,7 +205,9 @@ See HLD.md §13 for the detailed list. Highlights still relevant to the
 current loop:
 
 - **JSONL traffic log** — runs are not replayable/debuggable (§13.15).
-- **Retry-with-backoff** around DDG / LLM / Chroma calls (§13.17).
+- **Retry-with-backoff** around DDG / LLM / Chroma calls (§13.17) — DDG search
+  now retries across backends with a short backoff; LLM/Chroma retries are
+  still absent.
 - **Token/time telemetry footer** at end of `run()` (§13.19–13.21).
 - **`s.jina.ai` / `brave` search fallback** — DDG is the only backend (§13.6).
 - **Playwright JS fallback** for pages trafilatura can't extract (§13.10).
