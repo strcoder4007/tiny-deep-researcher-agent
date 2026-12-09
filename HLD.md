@@ -603,6 +603,12 @@ is treated as the final answer. Parsing reuses
 parsed dict with a string `tool` key counts as a tool call. Multiple
 tool calls in a single turn are executed in parallel via `ThreadPoolExecutor`.
 
+The advertised shape is `{"tool": name, "args": {...}}`, but models sometimes
+flatten the arguments (`{"tool": name, "query": ...}`) — observed with reasoning
+enabled. `_tool_call()` folds any extra top-level keys into `args` (explicit
+`args` wins on conflict), so such a call still reaches the tool with its
+parameters instead of failing on a missing one.
+
 ### 14.3 Loop algorithm (`agent.run`)
 
 1. `messages = [system(catalog), user(query)]`.

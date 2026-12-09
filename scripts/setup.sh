@@ -28,6 +28,23 @@ if [ -z "${LLM_BACKEND:-}" ]; then
   fi
 fi
 
+# The README tells users to run `bash scripts/setup.sh` without activating
+# anything, so use the venv interpreter explicitly.  A bare `pip` on Debian/
+# Ubuntu is the system pip, which refuses to install ("externally-managed-
+# environment", PEP 668) and would fail every retry.
+PY="${PYTHON:-.venv/bin/python}"
+if [ ! -x "${PY}" ]; then
+  # `python` is not guaranteed on PATH (Debian/Ubuntu ship python3).
+  BASE_PY="$(command -v python || command -v python3 || true)"
+  if [ -z "${BASE_PY}" ]; then
+    echo "No python interpreter found (need python or python3)" >&2
+    exit 1
+  fi
+  echo "Creating virtualenv in .venv ..."
+  "${BASE_PY}" -m venv .venv
+  PY=.venv/bin/python
+fi
+
 # pip cannot resume a partial download, and --retries only covers connection
 # setup: a TLS drop in the middle of a 400 MB wheel (SSL: RECORD_LAYER_FAILURE)
 # aborts the whole install.  Finished wheels stay in pip's cache, so retrying
@@ -37,10 +54,10 @@ PIP_FLAGS=(--retries 10 --timeout 120)
 PIP_ATTEMPTS="${PIP_ATTEMPTS:-5}"
 
 pip_retry() {
-  local pip_bin="$1"; shift
+  local py_bin="$1"; shift
   local attempt
   for attempt in $(seq 1 "${PIP_ATTEMPTS}"); do
-    if "${pip_bin}" install "${PIP_FLAGS[@]}" "$@"; then
+    if "${py_bin}" -m pip install "${PIP_FLAGS[@]}" "$@"; then
       return 0
     fi
     echo "pip attempt ${attempt} failed; retrying (cached wheels are reused)" >&2
@@ -53,20 +70,20 @@ pip_retry() {
 echo "=== Installing agent dependencies ==="
 if [ "${LLM_BACKEND}" = "mlx" ]; then
   # macOS wheels have no CUDA dependencies, so nothing to pre-pin.
-  pip_retry pip -r requirements.txt
+  pip_retry "${PY}" -r requirements.txt
 else
   # This env only runs the MiniLM embedder on CPU; vLLM installs its own CUDA
   # torch into .venv-vllm below.  Pre-installing the CPU wheel stops pip from
   # pulling ~4 GB of nvidia-* wheels that the agent env never uses.
-  pip_retry pip torch --index-url https://download.pytorch.org/whl/cpu
-  pip_retry pip -r requirements.txt
+  pip_retry "${PY}" torch --index-url https://download.pytorch.org/whl/cpu
+  pip_retry "${PY}" -r requirements.txt
 fi
 
 echo ""
 if [ "${LLM_BACKEND}" = "mlx" ]; then
   echo "=== Ensuring mlx-lm is up to date ==="
   echo "The model requires mlx-lm >= 0.31 (qwen3_5 architecture)."
-  pip install --upgrade mlx-lm
+  "${PY}" -m pip install --upgrade mlx-lm
 elif [ "${LLM_BACKEND}" = "llamacpp" ]; then
   echo "=== llama.cpp backend: no Python server to install ==="
   LLAMA_ROOT="${LLAMACPP_HOME:-$HOME/.local/llama.cpp}"
@@ -96,7 +113,7 @@ else
       "${UV_BIN}" venv .venv-vllm
     else
       python -m venv .venv-vllm
-      .venv-vllm/bin/pip install --upgrade pip
+      .venv-vllm/bin/python -m pip install --upgrade pip
     fi
   fi
 
@@ -110,7 +127,7 @@ else
       sleep 5
     done
   else
-    pip_retry .venv-vllm/bin/pip vllm vllm-bnb-plugin bitsandbytes
+    pip_retry .venv-vllm/bin/python vllm vllm-bnb-plugin bitsandbytes
   fi
 
   .venv-vllm/bin/vllm download-kernels ||
@@ -120,7 +137,7 @@ fi
 
 echo ""
 echo "=== Verifying agent dependencies ==="
-python - <<'PY'
+"${PY}" - <<'PY'
 import importlib
 
 mods = [
@@ -173,4 +190,4 @@ fi
 echo ""
 echo "=== Setup complete ==="
 echo "Start the LLM server:  bash scripts/serve.sh"
-echo "Run the agent:         python -m research_agent"
+echo "Run the agent:         .venv/bin/python -m research_agent"

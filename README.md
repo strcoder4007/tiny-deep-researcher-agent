@@ -51,7 +51,7 @@ bash scripts/setup.sh
 bash scripts/serve.sh
 
 # 3. In another terminal, run the agent
-python -m research_agent
+.venv/bin/python -m research_agent
 ```
 
 `setup.sh` and `serve.sh` pick the backend the same way `config.py` does:
