@@ -12,7 +12,10 @@ import ipaddress
 import re
 import socket
 import urllib.parse
+from pathlib import Path
 from typing import Callable, Optional
+
+from . import config
 
 UNTRUSTED_OPEN = "<<<UNTRUSTED_TOOL_OUTPUT>>>"
 UNTRUSTED_CLOSE = "<<<END_UNTRUSTED_TOOL_OUTPUT>>>"
@@ -37,7 +40,12 @@ def wrap_untrusted(body: str, label: str = "") -> str:
     head = f"{UNTRUSTED_OPEN}\n"
     if label:
         head += f"source: {label}\n"
-    return f"{head}{body}\n{UNTRUSTED_CLOSE}"
+    # A page can forge the closing marker to break out of the delimited
+    # region; neutralize exact marker tokens inside the body.
+    safe = body.replace(UNTRUSTED_OPEN, "<UNTRUSTED_TOOL_OUTPUT>").replace(
+        UNTRUSTED_CLOSE, "</UNTRUSTED_TOOL_OUTPUT>"
+    )
+    return f"{head}{safe}\n{UNTRUSTED_CLOSE}"
 
 
 def is_safe_public_url(
@@ -78,3 +86,46 @@ def is_safe_public_url(
         ):
             return False
     return True
+
+
+# --- Workspace confinement for the file tools (tools/file_tools.py) ---
+
+_DENIED_BASENAMES = {".env"}
+_DENIED_PREFIXES = (".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+_DENIED_SUFFIXES = {".key", ".pem"}
+
+
+def workspace_root() -> Path:
+    return Path(config.FILE_WORKSPACE_DIR).expanduser().resolve()
+
+
+def resolve_workspace_path(user_path: str) -> Path:
+    """Resolve `user_path` inside the workspace or raise ValueError.
+
+    Relative paths are taken against the workspace root; the result must
+    stay inside it after resolving `..` and symlinks. Secret-looking
+    names (.env*, private keys, anything under .git/) are denied outright.
+    """
+    root = workspace_root()
+    candidate = Path(user_path).expanduser()
+    if not candidate.is_absolute():
+        parts = candidate.parts
+        if parts and parts[0] == root.name:
+            # Models often prefix paths with the workspace directory name
+            # ("workspace/snake.html"); treat that as workspace-relative.
+            candidate = root.joinpath(*parts[1:]) if len(parts) > 1 else root
+        else:
+            candidate = root / candidate
+    resolved = candidate.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ValueError(f"path escapes the workspace: {user_path!r}")
+    rel_parts = resolved.relative_to(root).parts if resolved != root else ()
+    name = resolved.name
+    if (
+        name in _DENIED_BASENAMES
+        or name.startswith(_DENIED_PREFIXES)
+        or resolved.suffix.lower() in _DENIED_SUFFIXES
+        or ".git" in rel_parts
+    ):
+        raise ValueError(f"access denied: {name!r}")
+    return resolved

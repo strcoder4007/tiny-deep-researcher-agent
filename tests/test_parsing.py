@@ -65,3 +65,44 @@ def test_highlight_fallback_replaces_fetch_error():
     assert fallback["text"] == "extracted passage"
     assert fallback["source"] == "search-highlights"
     assert _with_highlight_fallback("https://x.test", result, {}) is result
+
+
+def test_parse_missing_outer_brace_repaired():
+    # Model stopped one closing brace short (complete string, outer
+    # object never closed) — the snake.html failure mode.
+    calls = _parse_tool_calls(
+        '{"tool": "write_file", "args": {"path": "s.html", "content": "</html>"}'
+    )
+    assert calls == [
+        {"tool": "write_file", "args": {"path": "s.html", "content": "</html>"}}
+    ]
+
+
+def test_parse_invalid_escape_repaired():
+    # JS code inside the JSON string with \' escapes (invalid JSON).
+    payload = (
+        r'{"tool": "write_file", "args": {"path": "s.js", '
+        r'"content": "if (k === \'ArrowLeft\') go();"}}'
+    )
+    calls = _parse_tool_calls(payload)
+    assert calls is not None
+    assert "ArrowLeft" in calls[0]["args"]["content"]
+
+
+def test_parse_literal_newline_in_string_repaired():
+    calls = _parse_tool_calls(
+        '{"tool": "write_file", "args": {"path": "s.txt", "content": "line1\nline2"}}'
+    )
+    assert calls is not None
+    assert calls[0]["args"]["content"] == "line1\nline2"
+
+
+def test_parse_truncated_mid_string_not_repaired():
+    # Unterminated content string = truncated payload; must stay a
+    # parse failure so the caller can retry with smaller chunks.
+    assert (
+        _parse_tool_calls(
+            '{"tool": "write_file", "args": {"path": "s.html", "content": "<html><body>abc'
+        )
+        is None
+    )

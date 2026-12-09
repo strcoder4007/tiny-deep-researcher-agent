@@ -13,7 +13,6 @@ import urllib.parse
 import urllib.request
 import zlib
 from html.parser import HTMLParser
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple, cast
 
@@ -71,12 +70,53 @@ def _get_ddg_session() -> DDGS:
     return _ddg_session
 
 
-@dataclass
 class ResearchTools:
-    llm: BaseChatModel
-    embedder: Embeddings
-    vectorstore: Chroma
-    text_splitter: RecursiveCharacterTextSplitter
+    """Shared agent resources.
+
+    The embedder (sentence-transformers download/load) and the Chroma
+    vectorstore are built lazily on first use: simple chat turns must not
+    pay their startup cost — or fail outright when the embedding model or
+    the memory directory is unavailable.
+    """
+
+    def __init__(
+        self,
+        llm: BaseChatModel,
+        embedder: Optional[Embeddings] = None,
+        vectorstore: Optional[Chroma] = None,
+        text_splitter: Optional[RecursiveCharacterTextSplitter] = None,
+    ) -> None:
+        self.llm = llm
+        self._embedder = embedder
+        self._vectorstore = vectorstore
+        self._lock = threading.RLock()
+        self.text_splitter = (
+            text_splitter if text_splitter is not None else create_text_splitter()
+        )
+
+    @property
+    def embedder(self) -> Embeddings:
+        if self._embedder is None:
+            with self._lock:
+                if self._embedder is None:
+                    self._embedder = CachingEmbeddings(create_embedder())
+        return self._embedder
+
+    @embedder.setter
+    def embedder(self, value: Embeddings) -> None:
+        self._embedder = value
+
+    @property
+    def vectorstore(self) -> Chroma:
+        if self._vectorstore is None:
+            with self._lock:
+                if self._vectorstore is None:
+                    self._vectorstore = create_vectorstore(self.embedder)
+        return self._vectorstore
+
+    @vectorstore.setter
+    def vectorstore(self, value: Chroma) -> None:
+        self._vectorstore = value
 
 
 class ReasoningChatOpenAI(ChatOpenAI):
@@ -112,7 +152,18 @@ def create_llm(
     model: str = config.LLM_MODEL,
     temperature: float = config.LLM_TEMPERATURE,
     max_tokens: int = config.LLM_MAX_TOKENS,
+    reasoning_effort: str = config.REASONING_EFFORT,
 ) -> BaseChatModel:
+    # llama.cpp reads top-level reasoning_effort and forwards it to the
+    # chat template. The template default (xhigh) makes weaker models
+    # loop on long generation tasks; medium keeps reasoning brief.
+    # "none"/"off" omits it entirely (server default applies).
+    extra: Dict[str, Any] = {}
+    if reasoning_effort and reasoning_effort.lower() not in ("none", "off"):
+        # Dedicated langchain-openai field (passed via model_kwargs it only
+        # warns and gets extracted anyway); forwarded per request, and
+        # llama.cpp passes it on to the chat template.
+        extra["reasoning_effort"] = reasoning_effort.lower()
     return ReasoningChatOpenAI(
         model=model,
         base_url=config.LLM_BASE_URL,
@@ -121,6 +172,7 @@ def create_llm(
         max_tokens=max_tokens,
         timeout=config.LLM_TIMEOUT,
         max_retries=2,
+        **extra,
         # Ask the server for token usage on streamed responses
         # (stream_options: {include_usage: true}); without it the agent's
         # token stats, budget guard, and compression trigger never fire.
@@ -230,11 +282,10 @@ def build_tools() -> ResearchTools:
     with _tools_lock:
         if _tools is not None:
             return _tools
-        embedder = CachingEmbeddings(create_embedder())
+        # Embedder/vectorstore build lazily on ResearchTools (first
+        # memory/retrieval use), not at startup.
         _tools = ResearchTools(
             llm=create_llm(),
-            embedder=embedder,
-            vectorstore=create_vectorstore(embedder),
             text_splitter=create_text_splitter(),
         )
         return _tools
@@ -804,7 +855,7 @@ def _fetch_url_uncached(url: str, timeout: int) -> Optional[Tuple[str, str]]:
 
     # Reddit blocks scrapers; use the JSON endpoint instead.
     host = urllib.parse.urlparse(url).netloc.lower()
-    if host.endswith("reddit.com"):
+    if host == "reddit.com" or host.endswith(".reddit.com"):
         try:
             sep = "&" if "?" in url else "?"
             json_url = f"{url}{sep}.json"
@@ -860,6 +911,70 @@ def timestamp() -> str:
     return datetime.utcnow().isoformat()
 
 
+def _repair_json_escapes(s: str) -> str:
+    """Escape backslashes that aren't valid JSON escapes (e.g. in JS code
+    like \\' or \\d inside a content string), which strict json.loads
+    rejects. Valid escapes are left untouched via the negative lookahead."""
+    return re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", s)
+
+
+def _close_json(s: str) -> Optional[str]:
+    """Append missing closing braces/brackets if `s` is only trivially
+    incomplete (model stopped a brace or two short, string already closed).
+    Returns None when inside a string (truncated payload — caller handles
+    that as failure) or when closers are many/mismatched."""
+    stack: list[str] = []
+    in_str = False
+    esc = False
+    for ch in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if not stack:
+                return None
+            opening = stack.pop()
+            if (opening == "{") != (ch == "}"):
+                return None
+    if in_str or esc or not stack or len(stack) > 4:
+        return None
+    closers = "".join("}" if c == "{" else "]" for c in reversed(stack))
+    return s + closers
+
+
+def _loads_json_loose(s: str):
+    """json.loads tolerant of the malformations weak local models emit in
+    tool-call payloads: literal control chars, invalid escapes, and a
+    missing final brace or two. Raises ValueError if still unparseable."""
+    variants = [s]
+    repaired = _repair_json_escapes(s)
+    if repaired != s:
+        variants.append(repaired)
+    closed = _close_json(s)
+    if closed:
+        variants.append(closed)
+        repaired_closed = _repair_json_escapes(closed)
+        if repaired_closed != closed:
+            variants.append(repaired_closed)
+    last_exc: Optional[Exception] = None
+    for variant in variants:
+        for kw in ({}, {"strict": False}):
+            try:
+                return json.loads(variant, **kw)
+            except Exception as exc:
+                last_exc = exc
+    raise ValueError(f"unparseable JSON: {last_exc}")
+
+
 def _extract_json_object(text: str) -> Optional[dict]:
     """Best-effort extraction of the first JSON object from an LLM response.
 
@@ -879,7 +994,7 @@ def _extract_json_object(text: str) -> Optional[dict]:
         cleaned = cleaned.strip()
     # Try direct parse first.
     try:
-        return json.loads(cleaned)
+        return _loads_json_loose(cleaned)
     except Exception:
         pass
     # Find the first balanced {...} span.
@@ -908,7 +1023,7 @@ def _extract_json_object(text: str) -> Optional[dict]:
             if depth == 0:
                 candidate = cleaned[start : i + 1]
                 try:
-                    return json.loads(candidate)
+                    return _loads_json_loose(candidate)
                 except Exception:
                     return None
     return None

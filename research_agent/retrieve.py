@@ -35,11 +35,26 @@ def passages(
         query_embedding = tools.embedder.embed_query(query)
     except Exception:
         return {}
-    ranked = sorted(
+    ranked_all = sorted(
         zip(chunks, embeddings),
         key=lambda pair: -cosine_similarity(query_embedding, pair[1]),
-    )[: config.RETRIEVE_TOP_K]
+    )
+    k = config.RETRIEVE_TOP_K
+    # Guarantee coverage: the best chunk from each page (best pages first)
+    # gets a slot, then remaining slots go to the best chunks overall.
+    # Without this one strong page monopolizes the top-k and every other
+    # page falls back to its full text in the caller, defeating retrieval.
+    best_by_url: Dict[str, int] = {}
+    for idx, ((url, _chunk), _emb) in enumerate(ranked_all):
+        best_by_url.setdefault(url, idx)
+    guaranteed = sorted(best_by_url, key=lambda u: best_by_url[u])[:k]
+    selected: set = {best_by_url[u] for u in guaranteed}
+    for idx in range(len(ranked_all)):
+        if len(selected) >= k:
+            break
+        selected.add(idx)
     grouped: Dict[str, List[str]] = {}
-    for (url, chunk), _ in ranked:
+    for idx in sorted(selected):
+        url, chunk = ranked_all[idx][0]
         grouped.setdefault(url, []).append(chunk)
     return grouped

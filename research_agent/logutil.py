@@ -203,8 +203,11 @@ def status_line(
     ttft: float = 0.0,
 ) -> str:
     """One-line LLM status: tok/s, tokens in/out, latency, context usage."""
-    tps = tokens / elapsed if elapsed > 0 and tokens else 0.0
     out_tokens = max(tokens - prompt_tokens, 0)
+    # Decode speed only: completion tokens over generation time (excluding
+    # prompt ingestion/ttft). Counting prompt tokens inflated tok/s.
+    gen_elapsed = elapsed - ttft if ttft and elapsed > ttft else elapsed
+    tps = out_tokens / gen_elapsed if gen_elapsed > 0 and out_tokens else 0.0
     parts = [
         yellow(bold(f"{tps:.1f} tok/s")),
         dim(" · "),
@@ -231,19 +234,22 @@ def run_summary(
     context_used: int,
     context_total: int,
     errors: List[str],
+    gen_time: float = 0.0,
 ) -> str:
     """Return a colored end-of-run summary block."""
     out_tokens = max(total_tokens - prompt_tokens, 0)
     lines = [
         dim("  Steps:   ") + bold(str(total_steps)),
-        dim("  Time:    ") + blue(f"{total_time:.1f}s"),
+        dim("  LLM:     ") + blue(f"{total_time:.1f}s"),
     ]
     if total_tool_time > 0:
         lines.append(dim("  Tools:   ") + yellow(f"{total_tool_time:.1f}s"))
     if total_fetch_time > 0:
         lines.append(dim("  Fetch:   ") + green(f"{total_fetch_time:.1f}s"))
     if total_tokens > 0:
-        avg = total_tokens / total_time if total_time > 0 else 0
+        # Completion tokens over generation time (fallback: LLM wall time).
+        denom = gen_time if gen_time > 0 else total_time
+        avg = out_tokens / denom if denom > 0 else 0
         lines.append(dim("  Speed:   ") + yellow(bold(f"{avg:.1f} tok/s")))
         lines.append(
             dim("  Tokens:  ")

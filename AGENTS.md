@@ -18,8 +18,10 @@ backend-agnostic; only the default model and `scripts/serve.sh` differ.
 
 **Core models (configurable via `.env`):**
 - LLM: `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` served by `mlx_lm.server`
-  on Apple Silicon, or a local `Qwen3.5-9B-Q4_K_M.gguf` served by
-  `llama-server` everywhere else. Chat model only, **reasoning always on**.
+  on Apple Silicon, or `prism-ml/Ternary-Bonsai-2.5-27B-GGUF:Q2_0` served by
+  `llama-server` everywhere else (pulled with `-hf`, exact file pinned with
+  `LLM_HF_FILE`, cached under `LLAMA_CACHE`, default `~/.local/models`).
+  Chat model only, **reasoning always on**.
 - Embeddings: `sentence-transformers/all-MiniLM-L6-v2` in-process (384d).
 
 ---
@@ -68,6 +70,7 @@ tiny-deep-researcher/
 │   ├── traffic.py          # per-run JSONL traffic log
 │   ├── logutil.py          # colors, previews, per-step tool-call logging
 │   ├── memtrack.py         # per-step timing/memory footer
+│   ├── selfinfo.py         # runtime self-knowledge block for the system prompt
 │   ├── sources.py          # topic → source routing
 │   ├── retrieve.py         # page-level passage retrieval
 │   ├── data/topic_sources.json  # topic keywords + preferred domains
@@ -78,6 +81,7 @@ tiny-deep-researcher/
 │       ├── web_search.py   # web_search / web_search_batch (You.com/DDG/Bing)
 │       ├── fetch_page.py   # fetch_page tool (trafilatura)
 │       ├── fetch_pages.py  # fetch_pages tool (parallel fetch)
+│       ├── file_tools.py   # list/read/write/append/edit workspace files
 │       ├── code_sandbox.py # run_python tool (opt-in, SANDBOX_ENABLED=1)
 │       ├── memory_tools.py # recall_memory / remember tools
 │       └── finalize.py     # final_answer tool + sentinel
@@ -91,8 +95,8 @@ tiny-deep-researcher/
 
 ## Agent Loop (`agent.py: run()`)
 
-1. `messages = [system(build_system_prompt(catalog)), user(query)]`.
-2. For `step` in `1..MAX_AGENT_STEPS` (default 6):
+1. `messages = [system(build_system_prompt(catalog + self-knowledge)), user(query)]`.
+2. For `step` in `1..MAX_AGENT_STEPS` (default 10):
    - `text, calls, info = llm.chat(messages, tools.llm)`.
    - Empty output → append the nudge (`config.AGENT_NUDGE`) and retry once;
      still empty → stop with an error.
@@ -145,7 +149,7 @@ a GGUF.
 **Reasoning is always on** (`--reasoning on` for llama.cpp). The thinking trace
 goes to `reasoning_content`, kept separate from `content`; `llm.chat()` prints
 it under `[reasoning]` and never adds it to the message history. Reasoning and
-the answer share `LLM_MAX_TOKENS` (default 4096).
+the answer share `LLM_MAX_TOKENS` (default 32768).
 
 **Apple Silicon (MLX)**
 
@@ -167,18 +171,23 @@ mlx_lm.server \
 **Linux / other (llama.cpp)**
 
 ```bash
-llama-server \
-  -m ~/.local/models/Qwen3.5-9B-Q4_K_M.gguf \
+LLAMA_CACHE=~/.local/models llama-server \
+  -hf prism-ml/Ternary-Bonsai-2.5-27B-GGUF:Q2_0 \
   --host 127.0.0.1 --port 8080 \
-  -c 32768 -ngl 99 --reasoning on
+  -c 131072 -ngl 99 -fa on -np 1 -ctk q8_0 -ctv q8_0 --no-mmproj --min-p 0 --reasoning on
 ```
 
 - **Needs:** `llama-server` on `PATH`, or an extracted release under
   `$LLAMACPP_HOME` (default `~/.local/llama.cpp/llama-*/`).
-- **Model:** any GGUF; the default Q4_K_M is ~5.3 GB, so `-ngl 99` fits a
-  16 GB card with room for the KV cache.
+- **Model:** any GGUF path or HF repo id[:quant]. The default `Q2_0` is
+  ~7.7 GB, so `-ngl 99` fits a 16 GB card with room for the KV cache;
+  `-np 1` avoids the automatic 4-slot server multiplying the state.
+- **Build:** the `Q2_0` file needs stock llama.cpp b11556 or newer
+  (b13099 is what this repo is developed against).
 - **Context:** `-c` (`LLM_MAX_MODEL_LEN`) also feeds `LLM_NUM_CTX`, so the
-  agent's compression trigger matches the served window.
+  agent's compression trigger matches the served window. History compression
+  fires at `CONTEXT_COMPRESS_AT` (default 80% of `LLM_NUM_CTX`, measured on
+  cumulative prompt tokens across steps).
 
 ---
 
@@ -197,8 +206,8 @@ llama-server \
 ## Configuration
 
 All env-read constants live in `config.py`; edit `.env` directly. Key keys:
-`LLM_BACKEND`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_TIMEOUT`,
-`LLM_MAX_TOKENS`, `LLM_MAX_MODEL_LEN`, `EMBED_MODEL`,
+`LLM_BACKEND`, `LLM_MODEL`, `LLM_HF_FILE`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_TIMEOUT`,
+`LLM_MAX_TOKENS`, `LLM_MAX_MODEL_LEN`, `CONTEXT_COMPRESS_AT`, `REASONING_EFFORT`, `FILE_WORKSPACE_DIR`, `EMBED_MODEL`,
 `SEARCH_RESULTS_PER_QUERY`, `SEARCH_PROVIDER`, `YDC_API_KEY`,
 `SEARCH_FALLBACK`, `SEARCH_FALLBACK_COOLDOWN`, `MAX_INITIAL_SEARCHES`,
 `SEARCH_HIGHLIGHT_CHARS`, `FETCH_READER_PROXY`, `BLOCK_PRIVATE_URLS`,

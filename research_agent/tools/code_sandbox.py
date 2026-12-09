@@ -49,10 +49,31 @@ def _isolation_prefix(workdir: str) -> Optional[List[str]]:
             f'(deny file-write*)(allow file-write* (subpath "{workdir}"))'
         )
         return ["sandbox-exec", "-p", profile]
-    if sys.platform.startswith("linux") and shutil.which("unshare"):
-        # New network namespace: no route out. The filesystem is not
-        # namespaced, so writes outside the temp dir are still possible.
-        return ["unshare", "-rn"]
+    if sys.platform.startswith("linux") and shutil.which("bwrap"):
+        # bubblewrap: private mount/network namespaces; host filesystem is
+        # read-only except the bound temp workdir. (Plain `unshare -rn`
+        # isolates the network only — the filesystem stays fully writable,
+        # so it is not used: no real confinement, no run.)
+        args = ["bwrap", "--ro-bind", "/usr", "/usr"]
+        if sys.prefix not in ("/usr",):
+            # Venv interpreters usually live outside /usr (e.g. ~/.venv).
+            args += ["--ro-bind", sys.prefix, sys.prefix]
+        args += [
+            "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64",
+            "--symlink", "usr/bin", "/bin",
+            "--proc", "/proc",
+            "--dev", "/dev",
+            "--bind", workdir, workdir,
+            "--chdir", workdir,
+            "--unshare-all",
+            "--die-with-parent",
+            "--clearenv",
+            "--setenv", "PATH", "/usr/bin:/bin",
+            "--setenv", "HOME", workdir,
+            "--setenv", "TMPDIR", workdir,
+        ]
+        return args
     return None
 
 
@@ -70,7 +91,7 @@ def run_python(code: str) -> Dict[str, Any]:
         if prefix is None:
             return {
                 "error": "no isolation available: needs sandbox-exec (macOS) "
-                "or unshare (Linux); refusing to run unisolated"
+                "or bubblewrap (Linux); refusing to run unisolated"
             }
         with open(f"{workdir}/snippet.py", "w", encoding="utf-8") as fh:
             fh.write(code)

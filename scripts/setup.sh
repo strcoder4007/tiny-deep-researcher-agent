@@ -97,7 +97,7 @@ elif [ "${LLM_BACKEND}" = "llamacpp" ]; then
     echo "  (the 'llama-*-bin-ubuntu-cuda-*.tar.gz' plus matching 'cudart-*' archive on" >&2
     echo "  NVIDIA), extract it under ${LLAMA_ROOT}, then run scripts/serve.sh." >&2
   fi
-  echo "Model: ${LLM_MODEL:-~/.local/models/Qwen3.5-9B-Q4_K_M.gguf}"
+  echo "Model: ${LLM_MODEL:-prism-ml/Ternary-Bonsai-2.5-27B-GGUF:Q2_0}"
 fi
 
 echo ""

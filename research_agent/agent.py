@@ -76,6 +76,21 @@ def _strip_tool_call(text: str) -> str:
     return cleaned[:start].strip()
 
 
+def _looks_like_failed_tool_call(text: str) -> bool:
+    """True when `text` looks like a tool call that failed to parse.
+
+    The common case is a write_file payload truncated by the output
+    budget mid-string: `_parse_tool_calls` returns nothing, and treating
+    the raw JSON as the final answer would silently drop the action.
+    """
+    s = text.strip()
+    if s.startswith("```"):
+        s = s[3:].lstrip()
+        if s.lower().startswith("json"):
+            s = s[4:].lstrip()
+    return (s.startswith("{") or s.startswith("[")) and '"tool"' in s[:200]
+
+
 def _log_tool(step: int, name: str, result: Any, elapsed: float = 0.0) -> None:
     """Print a tool step line + result, or log it only for quiet tools."""
     if name in QUIET_TOOLS and not (isinstance(result, dict) and "error" in result):
@@ -92,6 +107,16 @@ def _log_tool(step: int, name: str, result: Any, elapsed: float = 0.0) -> None:
         + logutil.dim(f"  {elapsed:.1f}s")
     )
     logutil._print(logutil.tool_result(result))
+
+
+def _domain_matches(domain: str, suffix: str) -> bool:
+    """True when `domain` equals `suffix` or is a subdomain of it.
+
+    Plain substring matching false-positives ("x.com" in "phoenix.com",
+    "nature.com" in "fakenature.com"); require a label boundary.
+    """
+    suffix = suffix.lower()
+    return domain == suffix or domain.endswith("." + suffix)
 
 
 def _for_message(result: Any) -> str:
@@ -156,6 +181,14 @@ def _digest_old_messages(messages: List[Any], current_step: int) -> None:
             continue
         if (getattr(msg, "additional_kwargs", None) or {}).get("step", 0) > cutoff:
             continue
+        # File reads are working data for multi-step coding (the model
+        # re-reads what digestion would throw away — a read_file result is
+        # single-line JSON, so a digest keeps only its first 300 chars).
+        # They are already size-bounded by the file tools; keep verbatim.
+        if content.startswith(
+            ("Tool result (read_file):", "Tool result (list_files):")
+        ):
+            continue
         msg.content = _digest_message(msg)
 
 
@@ -165,11 +198,11 @@ def _compress_messages(
     total_prompt_tokens: int,
     context_total: int,
 ) -> None:
-    """Summarize older tool results + history when prompt tokens exceed
-    ~50% of the context window.  Replaces old messages with a single
-    summary so the run stays bounded.
+    """Summarize older tool results + history when cumulative prompt tokens
+    exceed CONTEXT_COMPRESS_AT (default 80%) of the context window.
+    Replaces old messages with a single summary so the run stays bounded.
     """
-    if total_prompt_tokens < context_total * 0.5:
+    if total_prompt_tokens < context_total * config.CONTEXT_COMPRESS_AT:
         return
     # Find the oldest non-system message index.
     oldest_idx = None
@@ -268,7 +301,11 @@ def _maybe_recall_memory(
         score = r.get("score", 0)
         parts.append(f"- {content} (relevance: {score:.2f})")
     summary = "Prior research context:\n" + "\n".join(parts)
-    messages.insert(1, HumanMessage(content=summary))
+    # Recalled text is derived from previously fetched pages: keep it
+    # delimited as untrusted data like any other tool output.
+    messages.insert(
+        1, HumanMessage(content=security.wrap_untrusted(summary, "long-term memory"))
+    )
 
 
 def _execute_tool(
@@ -451,7 +488,9 @@ def run(
     answer_streamed = False
     total_tokens = 0
     total_prompt_tokens = 0
+    last_prompt_tokens = 0
     total_time = 0.0
+    total_gen_time = 0.0
     total_tool_time = 0.0
     total_fetch_time = 0.0
     context_total = config.LLM_NUM_CTX
@@ -472,12 +511,16 @@ def run(
         auto_urls: List[str] = []
         auto_results: List[tuple[str, Any]] = []
         auto_highlights: Dict[str, str] = {}
+        wave2_pool: List[str] = []
         # Relaxed ending: once enough successful research rounds have been
         # logged, don't let the model open yet another research round — it
         # ends the loop by writing the answer, instead of grinding through
         # every step and dying as "stopped after N steps without a final
         # answer" (the model rarely calls final_answer on its own).
-        if research_rounds >= config.RESEARCH_ROUND_LIMIT:
+        # The last step always finalizes too: reserve it for the answer so
+        # a run that spent its steps on tool work (e.g. writing and
+        # verifying a file) still ends with a user-visible reply.
+        if research_rounds >= config.RESEARCH_ROUND_LIMIT or step == max_steps:
             messages.append(HumanMessage(content=config.AGENT_FINALIZE))
             traffic.log(
                 "llm_request", step=step, mode="finalize", stream=stream_final,
@@ -497,6 +540,8 @@ def run(
             total_time += llm_time
             total_tokens += info["tokens"]
             total_prompt_tokens += info["prompt_tokens"]
+            last_prompt_tokens = info["prompt_tokens"]
+            total_gen_time += max(info["elapsed"] - info.get("ttft", 0.0), 0.0)
             # The model may repeat its prose answer inside a
             # {"final_answer": ...} block; prefer that payload when present.
             answer = llm.extract_final_answer(text) or (
@@ -533,10 +578,19 @@ def run(
         total_time += llm_time
         total_tokens += info["tokens"]
         total_prompt_tokens += info["prompt_tokens"]
+        last_prompt_tokens = info["prompt_tokens"]
+        total_gen_time += max(info["elapsed"] - info.get("ttft", 0.0), 0.0)
 
         # Nudge retry once on empty/degenerate output (HLD §13.16 pattern).
         if not text.strip() and not calls:
-            messages.append(HumanMessage(content=config.AGENT_NUDGE))
+            _nudge = (
+                "You repeated the same reasoning several times and were cut "
+                "off before answering. Do not deliberate further: immediately "
+                "emit the next tool call or the final answer."
+                if info.get("reasoning_loop")
+                else config.AGENT_NUDGE
+            )
+            messages.append(HumanMessage(content=_nudge))
             traffic.log(
                 "llm_request", step=step, mode="nudge", stream=stream_final,
                 messages=_messages_for_traffic(messages),
@@ -556,6 +610,8 @@ def run(
             total_time += nudge_llm_time
             total_tokens += nudge_info["tokens"]
             total_prompt_tokens += nudge_info["prompt_tokens"]
+            last_prompt_tokens = nudge_info["prompt_tokens"]
+            total_gen_time += max(nudge_info["elapsed"] - nudge_info.get("ttft", 0.0), 0.0)
             if not text.strip() and not nudge_calls:
                 errors.append(f"step {step}: empty model output after nudge")
                 break
@@ -572,6 +628,31 @@ def run(
                 )
 
         if not calls:
+            if _looks_like_failed_tool_call(text):
+                consecutive_error_steps += 1
+                errors.append(f"step {step}: truncated/unparseable tool call")
+                logutil._print(
+                    logutil.error("tool call was incomplete — not executed")
+                )
+                messages.append(AIMessage(content=text))
+                messages.append(
+                    HumanMessage(
+                        content=(
+                            "Tool result (error): your previous reply looked like a "
+                            "tool call but was incomplete or malformed and was NOT "
+                            "executed (truncated by the output budget, or invalid "
+                            "JSON escaping). "
+                            "Retry with a complete, valid JSON payload."
+                        ),
+                        additional_kwargs={"step": step},
+                    )
+                )
+                if consecutive_error_steps >= 2:
+                    errors.append(
+                        f"step {step}: stopped: repeated truncated tool calls"
+                    )
+                    break
+                continue
             # No tool call: treat the text as the final answer. If the model
             # also emitted a {"final_answer": ...} block, prefer that payload
             # so the answer is not duplicated by the surrounding prose.
@@ -661,7 +742,9 @@ def run(
 
         def _skipped(url: str) -> bool:
             domain = urlparse(url).netloc.lower()
-            return any(skip in domain for skip in config.AUTO_FETCH_SKIP_DOMAINS) or domain in failed_domains
+            return any(
+                _domain_matches(domain, skip) for skip in config.AUTO_FETCH_SKIP_DOMAINS
+            ) or domain in failed_domains
 
         for call, (name, result, _, _) in zip(calls, executed):
             if name != "web_search" or not isinstance(result, list):
@@ -687,16 +770,37 @@ def run(
                     auto_highlights.setdefault(
                         url, str(item.get("highlights") or "")
                     )
+            # Reserve pool for the adaptive second wave: candidates beyond
+            # this wave's top-N slice (wave 1 takes auto_urls above).
+            for item in result[config.AUTO_FETCH_TOP_N :]:
+                if not (isinstance(item, dict) and item.get("url")):
+                    continue
+                url = item["url"]
+                if (
+                    not _skipped(url)
+                    and url not in fetched_urls
+                    and url not in auto_urls
+                    and url not in wave2_pool
+                ):
+                    wave2_pool.append(url)
+                    auto_highlights.setdefault(
+                        url, str(item.get("highlights") or "")
+                    )
         # Fetch order: sources that fit the topic, then the generic preferred
         # list, then everything else.
         def _rank(url: str) -> int:
             domain = urlparse(url).netloc.lower()
-            if any(topic in domain for topic in topic_domains):
+            if any(_domain_matches(domain, topic) for topic in topic_domains):
                 return 0
-            return 1 if any(pref in domain for pref in config.PREFERRED_DOMAINS) else 2
+            return 1 if any(_domain_matches(domain, pref) for pref in config.PREFERRED_DOMAINS) else 2
 
         auto_urls.sort(key=lambda u: (_rank(u), u))
+        # Anything trimmed by the cap stays available for wave 2.
+        wave2_pool.extend(auto_urls[config.AUTO_FETCH_MAX_TOTAL :])
         auto_urls = auto_urls[: config.AUTO_FETCH_MAX_TOTAL]
+        wave2_pool = sorted(
+            set(wave2_pool) - set(auto_urls), key=lambda u: (_rank(u), u)
+        )
         if auto_urls:
             fetch_fn = get_tool("fetch_page")
             if fetch_fn is not None:
@@ -750,6 +854,7 @@ def run(
         # If thin and we haven't hit the max, fetch the next wave.
         if (
             auto_urls
+            and wave2_pool
             and config.AUTO_FETCH_WAVE_THRESHOLD > 0
             and len(auto_results) < config.AUTO_FETCH_MAX_TOTAL
         ):
@@ -763,30 +868,59 @@ def run(
                 successful >= config.AUTO_FETCH_MIN_SUCCESSFUL
                 and total_chars / max(successful, 1) < config.AUTO_FETCH_WAVE_THRESHOLD
             ):
-                # Content looks thin — fetch more.
-                remaining = config.AUTO_FETCH_MAX_TOTAL - len(auto_urls)
-                extra_urls = [url for url in auto_urls if url not in {a[0] for a in auto_results} and urlparse(url).netloc.lower() not in failed_domains]
-                for url in extra_urls[: remaining]:
+                # Content looks thin — fetch more from the reserve pool
+                # (search hits beyond wave 1's slice / candidates trimmed
+                # by the cap), with the same hard timeout as wave 1.
+                remaining = config.AUTO_FETCH_MAX_TOTAL - len(auto_results)
+                batch_urls = [
+                    u for u in wave2_pool if u not in {a[0] for a in auto_results}
+                ][:remaining]
+                if batch_urls and fetch_fn is not None:
                     if verbose:
-                        logutil._print(logutil.dim(f"  adaptive wave: fetching {url}…"))
-                    wave_start = time.perf_counter()
-                    try:
-                        res = fetch_fn["fn"](url)
-                        res = _with_highlight_fallback(url, res, auto_highlights)
-                        fetch_time += time.perf_counter() - wave_start
-                        auto_results.append((url, res))
-                        traffic.log(
-                            "fetch", step=step, url=url, result=res,
-                            elapsed=round(time.perf_counter() - wave_start, 3),
+                        logutil._print(
+                            logutil.dim(
+                                f"  adaptive wave: fetching {len(batch_urls)} more URL(s)…"
+                            )
                         )
-                        if isinstance(res, dict) and "error" in res:
-                            failed_domains.add(urlparse(url).netloc.lower())
-                        if verbose:
-                            _log_tool(step, "fetch_page(wave2)", res)
-                    except Exception as exc:
+                    wave_start = time.perf_counter()
+                    wave_executor = ThreadPoolExecutor(
+                        max_workers=min(len(batch_urls), config.FETCH_CONCURRENCY)
+                    )
+                    wave_futures = {
+                        wave_executor.submit(
+                            contextvars.copy_context().run, fetch_fn["fn"], url
+                        ): url
+                        for url in batch_urls
+                    }
+                    try:
+                        for future, url in wave_futures.items():
+                            started_f = time.perf_counter()
+                            try:
+                                res = future.result(
+                                    timeout=config.REQUEST_TIMEOUT + 10
+                                )
+                            except FuturesTimeoutError:
+                                res = {
+                                    "error": f"fetch timed out after {config.REQUEST_TIMEOUT + 10}s"
+                                }
+                            except Exception as exc:
+                                res = {"error": f"{type(exc).__name__}: {exc}"}
+                            res = _with_highlight_fallback(url, res, auto_highlights)
+                            auto_results.append((url, res))
+                            if isinstance(res, dict) and "error" in res:
+                                failed_domains.add(urlparse(url).netloc.lower())
+                            traffic.log(
+                                "fetch", step=step, url=url, result=res,
+                                elapsed=round(time.perf_counter() - started_f, 3),
+                            )
+                            if verbose:
+                                _log_tool(
+                                    step, "fetch_page(wave2)", res,
+                                    time.perf_counter() - started_f,
+                                )
+                    finally:
                         fetch_time += time.perf_counter() - wave_start
-                        auto_results.append((url, {"error": str(exc)}))
-                        failed_domains.add(urlparse(url).netloc.lower())
+                        wave_executor.shutdown(wait=False, cancel_futures=True)
 
         step_elapsed = time.perf_counter() - step_started
         total_tool_time += tool_time
@@ -795,8 +929,9 @@ def run(
             logutil._print(
                 memtrack.step_footer(
                     step, llm_time, tool_time, fetch_time, step_elapsed,
-                    len(calls), len(auto_urls),
-                    total_prompt_tokens, context_total,
+                    len(calls), len(auto_results),
+                    last_prompt_tokens, context_total,
+                    last_prompt_tokens=last_prompt_tokens,
                 )
             )
 
@@ -856,8 +991,8 @@ def run(
 
         _digest_old_messages(messages, step)
 
-        # C1: Context compression — when prompt tokens exceed ~50%
-        # of the context window, summarize older messages.
+        # C1: Context compression — when cumulative prompt tokens exceed
+        # CONTEXT_COMPRESS_AT (default 80%) of the window, summarize older messages.
         _compress_messages(messages, tools, total_prompt_tokens, context_total)
 
         if has_final:
@@ -867,8 +1002,13 @@ def run(
         errors.append(f"stopped after {max_steps} steps without a final answer")
 
     if not answer and steps:
-        # Fall back to the last model text if the loop never finalized.
-        answer = str(steps[-1].get("answer") or steps[-1].get("result") or "")
+        # Fall back to the last model-text answer if the loop never
+        # finalized. Never use a tool result: str(result_dict) presented
+        # as the "answer" is garbage (e.g. a file-write receipt).
+        for _s in reversed(steps):
+            if _s.get("answer"):
+                answer = str(_s["answer"])
+                break
 
     references: List[Dict[str, Any]] = []
     references_block = ""
@@ -880,7 +1020,7 @@ def run(
         except Exception as exc:  # noqa: BLE001 - citations must not fail a run
             errors.append(f"citation check failed: {type(exc).__name__}: {exc}")
 
-    context_used = total_prompt_tokens
+    context_used = last_prompt_tokens
     logutil._print(logutil.run_summary(
             total_steps=len(steps),
             total_time=total_time,
@@ -891,6 +1031,7 @@ def run(
             context_used=context_used,
             context_total=context_total,
             errors=errors,
+            gen_time=total_gen_time,
         )
     )
     logutil.log_only(logutil.agent(f"Answer: {answer}"))
@@ -902,6 +1043,7 @@ def run(
         references=references,
         tokens=total_tokens,
         prompt_tokens=total_prompt_tokens,
+        last_prompt_tokens=last_prompt_tokens,
     )
     traffic.close()
     logutil.close_log()
@@ -935,6 +1077,7 @@ def run(
         "references_block": references_block,
         "tokens": total_tokens,
         "prompt_tokens": total_prompt_tokens,
+        "last_prompt_tokens": last_prompt_tokens,
         "model": config.LLM_MODEL,
         "elapsed": round(total_time + total_tool_time + total_fetch_time, 2),
     }

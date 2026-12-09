@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 
-from . import config, logutil
+from . import config, logutil, selfinfo
 from .tools import _extract_json_object, count_tokens
 _PROMPT_TEMPLATE = """You are a research assistant running on the user's local machine. Your job is to produce thorough, well-sourced answers to research questions.
 
@@ -39,6 +39,8 @@ Day of week: {day_of_week}
 - Be direct, factual, and well-organized. No fluff.
 - This is a multi-turn chat: remember earlier context and follow up coherently.
 - Match the user's language and tone.
+
+{self_block}
 
 ## Tools
 {catalog}
@@ -98,6 +100,7 @@ def build_system_prompt(catalog: str, sources_note: str = "") -> str:
         catalog=catalog,
         sources_note=f"\n{sources_note}\n" if sources_note else "",
         max_initial_searches=config.MAX_INITIAL_SEARCHES,
+        self_block=selfinfo.build_self_knowledge(),
     )
 
 
@@ -215,8 +218,20 @@ def chat(
     _buffer: List[str] = []
     _streaming = False
     _structured_detected = False
+    _reasoning_open = False
+    _reasoning_loop = False
+    _reasoning_block_buf = ""
+    _reasoning_block_counts: Dict[str, int] = {}
 
-    for chunk in llm.stream(messages):
+    def _close_reasoning() -> None:
+        nonlocal _reasoning_open
+        if _reasoning_open:
+            print(logutil.C.RESET)
+            print()
+            _reasoning_open = False
+
+    stream_iter = iter(llm.stream(messages))
+    for chunk in stream_iter:
         if first_token_time is None:
             first_token_time = time.perf_counter()
         # Usage usually arrives on a final content-less chunk, so collect
@@ -236,6 +251,34 @@ def chat(
         reasoning_delta = extra.get("reasoning_content") or extra.get("reasoning")
         if reasoning_delta:
             reasoning_chunks.append(str(reasoning_delta))
+            # Show reasoning live, dimmed, before any content — every turn,
+            # in the same position. (Suppressed in quiet/JSON mode.)
+            if not logutil._quiet:
+                if not _reasoning_open:
+                    logutil._print(logutil.dim("  [reasoning]"))
+                    print(logutil.C.DIM, end="", flush=True)
+                    _reasoning_open = True
+                print(str(reasoning_delta), end="", flush=True)
+            # Loop guard: the same substantial reasoning block repeated
+            # 3+ times means the model is cycling (verbatim paragraph /
+            # code redrafts) instead of progressing to output. Stop the
+            # stream early — only while no content has been emitted yet;
+            # the caller retries with a loop-aware nudge.
+            if not chunks:
+                _reasoning_block_buf += str(reasoning_delta)
+                while "\n\n" in _reasoning_block_buf and not _reasoning_loop:
+                    _block, _reasoning_block_buf = _reasoning_block_buf.split(
+                        "\n\n", 1
+                    )
+                    _norm = " ".join(_block.split())
+                    if len(_norm) >= 80:
+                        _reasoning_block_counts[_norm] = (
+                            _reasoning_block_counts.get(_norm, 0) + 1
+                        )
+                        if _reasoning_block_counts[_norm] >= 3:
+                            _reasoning_loop = True
+                if _reasoning_loop:
+                    break
         content = getattr(chunk, "content", "")
         if content:
             chunks.append(str(content))
@@ -250,6 +293,7 @@ def chat(
                 elif len(stripped) > 50 and not any(c in stripped for c in "{["):
                     # No structured markers after 50 chars — plain text
                     # (the final answer), start streaming it live.
+                    _close_reasoning()
                     _streaming = True
                     print(logutil.C.CYAN, end="", flush=True)
                     print(stripped, end="", flush=True)
@@ -257,10 +301,32 @@ def chat(
                 # Continue streaming: chunks are deltas, print as-is.
                 print(str(content), end="", flush=True)
 
+    if _reasoning_loop:
+        _close_stream = getattr(stream_iter, "close", None)
+        if callable(_close_stream):
+            try:
+                _close_stream()
+            except Exception:
+                pass
+        logutil._print(logutil.error("reasoning loop detected — stopped generation"))
+
     elapsed = time.perf_counter() - started
     ttft = first_token_time - started if first_token_time is not None else 0.0
 
     text = "".join(chunks).strip()
+
+    # Short plain-text answers never cross the live-stream threshold above;
+    # flush the buffer now so they appear in the same place (during the
+    # call, before the done/step/summary lines) instead of being reprinted
+    # by the CLI after the summary.
+    if stream_final and not _streaming and not _structured_detected and _buffer:
+        _flush = "".join(_buffer).strip()
+        if _flush and not _flush.startswith(("{", "[", "```")):
+            _close_reasoning()
+            _streaming = True
+            print(logutil.C.CYAN, end="", flush=True)
+            print(_flush, end="", flush=True)
+    _close_reasoning()
 
     # If we were streaming plain text, print a newline at the end.
     streamed = _streaming and not _structured_detected
@@ -287,6 +353,7 @@ def chat(
         "ttft": ttft,
         "streamed": streamed,
         "reasoning": reasoning,
+        "reasoning_loop": _reasoning_loop,
     }
 
     logutil._print(
@@ -297,12 +364,11 @@ def chat(
         + (logutil.dim(" (estimated)") if estimated else "")
     )
 
-    if reasoning:
-        logutil._print(logutil.dim(f"  [reasoning]\n{reasoning}"))
-        if not text:
-            logutil._print(
-                logutil.dim("  (reasoning used the whole output budget)")
-            )
+    # Reasoning was already shown live above; only the budget notice remains.
+    if reasoning and not text:
+        logutil._print(
+            logutil.dim("  (reasoning used the whole output budget)")
+        )
 
     calls = _parse_tool_calls(text)
     return text, calls if calls else [], info

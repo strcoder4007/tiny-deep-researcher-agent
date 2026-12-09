@@ -9,3 +9,4 @@ logs
 .omp
 .ruff_cache
 .understand-anything
+workspace/

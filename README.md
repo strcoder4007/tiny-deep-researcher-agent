@@ -30,9 +30,10 @@ stay local; web search leaves the machine (DuckDuckGo/Bing, or You.com when
 - **Linux or macOS**, any GPU (or CPU) — llama.cpp runs wherever it compiles
 - A **`llama-server` binary**: either on `PATH`, or an extracted release under
   `$LLAMACPP_HOME` (default `~/.local/llama.cpp/llama-*/`)
-- A **GGUF model** at `LLM_MODEL` (default
-  `~/.local/models/Qwen3.5-9B-Q4_K_M.gguf`), or an HF repo id that
-  `llama-server -hf` can pull
+- A **GGUF model**: a local `.gguf` path or an HF repo id[:quant] that
+  `llama-server -hf` pulls into `LLAMA_CACHE` (default `~/.local/models`).
+  The default is `prism-ml/Ternary-Bonsai-2.5-27B-GGUF:Q2_0`, which needs
+  stock llama.cpp b11556+
 - On NVIDIA, use the CUDA build and leave `LLAMACPP_GPU_LAYERS=99` (all layers
   on the GPU)
 
@@ -42,7 +43,7 @@ stay local; web search leaves the machine (DuckDuckGo/Bing, or You.com when
 # 1. Install the agent deps (llama.cpp is a separate binary; see above)
 bash scripts/setup.sh
 
-# 2. Start the LLM server (the GGUF must already be on disk)
+# 2. Start the LLM server (downloads the default model on first run)
 bash scripts/serve.sh
 
 # 3. In another terminal, run the agent
@@ -74,7 +75,7 @@ What each server runs:
 | Backend | Model | Notes |
 |---|---|---|
 | `mlx` | `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` | ~5 GB, MLX-only format |
-| `llamacpp` | `Qwen3.5-9B-Q4_K_M.gguf` (path in `LLM_MODEL`) | single binary, `-c 32768`, GPU offload via `-ngl`, **always** `--reasoning on` |
+| `llamacpp` | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF:Q2_0` (or any path/repo in `LLM_MODEL`) | single binary, `-c 131072`, `-ctk/-ctv q8_0`, `-ngl 99`, `-fa on`, `-np 1`, **always** `--reasoning on` |
 
 > **Note:** the server binds the port immediately and loads the weights lazily
 > on the first request — silence after "Download complete" means it's ready,
@@ -104,7 +105,7 @@ the sources consulted.
 Reasoning is always on. The server streams the model's thinking separately from
 the answer, and `llm.chat()` prints it in dim text under `[reasoning]` before
 the tool call or final answer. The trace never enters the message history.
-Because thinking and the answer share `LLM_MAX_TOKENS`, the default cap is 4096.
+Because thinking and the answer share `LLM_MAX_TOKENS`, the default cap is 16384.
 
 ## Tests
 
@@ -140,7 +141,7 @@ user query
 │      │            │                                          │
 │      └────────────┘  tool result appended to messages        │
 │                                                              │
-│   loop capped at MAX_AGENT_STEPS (default 6)                 │
+│   loop capped at MAX_AGENT_STEPS (default 10)                 │
 └──────────────────────────────────────────────────────────────┘
                     │
                     ▼
@@ -216,7 +217,7 @@ so later sessions start from prior research. Texts shorter than
 |---|---|
 | Agent loop | Custom tool-calling loop (`agent.py`), no framework |
 | Tool registry | `@tool` decorator + auto-discovery (`research_agent/tools/`) |
-| LLM | `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX) or a `.gguf` (llama.cpp) |
+| LLM | `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX) or `prism-ml/Ternary-Bonsai-2.5-27B-GGUF:Q2_0` (llama.cpp) |
 | LLM server | `mlx_lm.server` on Apple Silicon or `llama-server` for GGUF — both OpenAI-compatible |
 | LLM client | `ReasoningChatOpenAI` (a `ChatOpenAI` subclass that keeps `reasoning_content`) pointed at the local server |
 | Embeddings | `sentence-transformers/all-MiniLM-L6-v2` in-process via `langchain_huggingface` (384d) |
@@ -235,19 +236,26 @@ Edit `.env` directly. Key settings:
 # LLM (OpenAI-compatible server)
 # Leave LLM_MODEL unset to auto-pick per backend; pin it to override.
 LLM_BACKEND=mlx               # mlx | llamacpp; auto-detected when unset
-LLM_MODEL=...                 # defaults per backend; for llamacpp it is the .gguf path
+LLM_MODEL=...                 # defaults per backend; for llamacpp a .gguf path or repo id[:quant]
+LLM_HF_FILE=...               # optional exact file in that repo; overrides the :quant pick
 LLM_BASE_URL=http://localhost:8080/v1
 LLM_API_KEY=not-needed
 LLM_TIMEOUT=180               # seconds; LLM request timeout
-LLM_MAX_TOKENS=4096           # completion cap; reasoning + answer share it
+LLM_MAX_TOKENS=32768          # completion cap; reasoning + answer share it
 LLM_TEMPERATURE=0.25
+REASONING_EFFORT=medium       # chat template effort; xhigh loops on big generation
 
 # Served context window; also drives LLM_NUM_CTX. Passed to llama-server as -c.
-LLM_MAX_MODEL_LEN=32768
+LLM_MAX_MODEL_LEN=131072
+KV_CACHE_TYPE_K=q8_0          # KV cache quantization (halves KV vs f16)
+KV_CACHE_TYPE_V=q8_0
+# Compress older history once cumulative prompt tokens reach this fraction of LLM_NUM_CTX.
+CONTEXT_COMPRESS_AT=0.8
 
 # llama.cpp only (read by scripts/serve.sh)
 LLAMACPP_HOME=~/.local/llama.cpp  # where llama-*/ releases are extracted
 LLAMACPP_GPU_LAYERS=99            # -ngl: layers offloaded to the GPU
+LLAMA_CACHE=~/.local/models       # where -hf downloads are cached
 
 # Embeddings (in-process)
 EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
@@ -278,7 +286,7 @@ TRAFFIC_LOG_DIR=logs
 TRAFFIC_MAX_CHARS=4000
 
 # Agent loop
-MAX_AGENT_STEPS=6             # max tool-call turns per run
+MAX_AGENT_STEPS=10            # max tool-call turns per run
 RESEARCH_ROUND_LIMIT=2        # after this many research rounds, force the final answer
 AUTO_FETCH_TOP_N=3            # top search hits fetched automatically (no extra LLM call)
 AUTO_FETCH_MAX_TOTAL=6        # cap on auto-fetched pages per step
@@ -328,9 +336,10 @@ LANGCHAIN_PROJECT=tiny-deep-researcher
 > The model's native context is 262K (256K). Even the full window fits
 > comfortably on a 16 GB Mac, so there's no need to cap context.
 
-> **NVIDIA, 16 GB card:** the Q4_K_M GGUF is ~5.3 GB, so `-ngl 99` fits all
-> layers in VRAM and still leaves room for a 32K KV cache. Raise
-> `LLM_MAX_MODEL_LEN` only if the card has room for a larger cache.
+> **NVIDIA, 16 GB card:** the default Q2_0 GGUF is ~7.1 GiB, so `-ngl 99` fits all
+> layers in VRAM with room for the KV cache at the default 64K context (4.0 GiB,
+> f16). 96K (~6 GiB KV) also fits; 128K f16 (~8 GiB KV) does not fit alongside
+> the weights on 16 GB.
 
 > **Performance:** this 4-bit 9B is much lighter and faster than the old 27B
 > 2-bit, but multi-page research runs still take a while — that's the model,

@@ -98,12 +98,12 @@ Unlike the original sub-agent design, there are **no** `Annotated[..., operator.
 |---|---|
 | Client | `ReasoningChatOpenAI`, a `langchain_openai.ChatOpenAI` subclass that keeps the non-standard `reasoning_content` deltas |
 | Server | `mlx_lm.server` on Apple Silicon, `llama-server` for GGUF elsewhere (both OpenAI-compatible) |
-| Model | `.env`: `LLM_MODEL`, default per backend — `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX) or the local `Qwen3.5-9B-Q4_K_M.gguf` (llama.cpp) |
+| Model | `.env`: `LLM_MODEL`, default per backend — `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX) or `prism-ml/Ternary-Bonsai-2.5-27B-GGUF:Q2_0` (llama.cpp) |
 | Backend | `.env`: `LLM_BACKEND` (`mlx` \| `llamacpp`), auto-detected from the platform |
 | Base URL | `.env`: `LLM_BASE_URL` (default `http://localhost:8080/v1`) |
-| Context window | MLX: native 262K from the model `config.json`. llama.cpp: `-c LLM_MAX_MODEL_LEN` (default 32768), which also feeds `LLM_NUM_CTX` |
+| Context window | MLX: native 262K from the model `config.json`. llama.cpp: `-c LLM_MAX_MODEL_LEN` (default 131072), which also feeds `LLM_NUM_CTX`; KV cache q8_0 (`KV_CACHE_TYPE_K/V`); history compression at `CONTEXT_COMPRESS_AT` (0.8) of `LLM_NUM_CTX` |
 | Reasoning | **Always on.** The server puts the thinking trace in `reasoning_content` and the answer/tool call in `content`; `llm.chat()` prints the trace in dim text and keeps it out of the message history |
-| Max tokens | `LLM_MAX_TOKENS` (default 4096) caps reasoning **plus** answer; a trace alone can be hundreds of tokens |
+| Max tokens | `LLM_MAX_TOKENS` (default 32768) caps reasoning **plus** answer; a trace alone can be hundreds of tokens |
 | Embeddings | Local in-process `langchain_huggingface.HuggingFaceEmbeddings` (`.env`: `EMBED_MODEL`, default `sentence-transformers/all-MiniLM-L6-v2`) — CPU or CUDA, no change needed |
 | Streaming | `llm.chat()` uses `ChatOpenAI.stream()` for real-time token output |
 | Caching | `CachingEmbeddings` wrapper avoids redundant embedding computation |
@@ -234,7 +234,7 @@ The server speaks the OpenAI `/v1` protocol at `http://localhost:8080/v1`. `conf
 
 ```bash
 bash scripts/setup.sh     # agent deps; llama.cpp ships as a binary
-bash scripts/serve.sh     # llama-server -m <gguf> -c 32768 -ngl 99 --reasoning on
+bash scripts/serve.sh     # llama-server -m <gguf> -c 131072 -ngl 99 --reasoning on
 ```
 
 This is the default backend off Apple Silicon. llama.cpp serves GGUF files
@@ -244,8 +244,8 @@ directly and needs no Python server environment.
 |---|---|
 | OS | Linux or macOS |
 | Binary | `llama-server` on `PATH`, or an extracted release under `$LLAMACPP_HOME` (default `~/.local/llama.cpp/llama-*/`) |
-| Model | `LLM_MODEL`: a `.gguf` path (default `~/.local/models/Qwen3.5-9B-Q4_K_M.gguf`) or an HF repo id pulled with `-hf` |
-| Context | `-c LLM_MAX_MODEL_LEN` (default 32768); also feeds `LLM_NUM_CTX` |
+| Model | `LLM_MODEL`: a `.gguf` path or an HF repo id[:quant] pulled with `-hf` (default `prism-ml/Ternary-Bonsai-2.5-27B-GGUF:Q2_0`, cached in `LLAMA_CACHE`) |
+| Context | `-c LLM_MAX_MODEL_LEN` (default 131072); also feeds `LLM_NUM_CTX` (KV q8_0; compression at `CONTEXT_COMPRESS_AT`, default 0.8) |
 | GPU | `-ngl LLAMACPP_GPU_LAYERS` (default 99 = all layers) |
 
 > **Reasoning is always on.** `serve.sh` passes `--reasoning on`. llama.cpp
@@ -253,7 +253,7 @@ directly and needs no Python server environment.
 > `content`, so the agent's tool-call parsing is unaffected. `ChatOpenAI` drops
 > `reasoning_content`, which is why `create_llm()` uses `ReasoningChatOpenAI` to
 > re-attach it for display. Reasoning tokens share `LLM_MAX_TOKENS` with the
-> answer, so the cap is 4096 rather than 2048.
+> answer, so the cap is 16384 rather than 2048.
 
 > **CUDA builds:** prebuilt releases need their bundled `libcudart`/`libcublas`.
 > `serve.sh` adds the binary's directory and `${LLAMACPP_HOME}/cudart-*` to
@@ -290,13 +290,18 @@ All values read from env vars with sensible defaults. Key settings:
 ```bash
 # Models
 LLM_BACKEND=mlx                # mlx | llamacpp; auto-detected
+# MLX default. For llama.cpp: prism-ml/Ternary-Bonsai-2.5-27B-GGUF:Q2_0
 LLM_MODEL=Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit
 LLM_BASE_URL=http://localhost:8080/v1
 LLM_API_KEY=not-needed
 LLM_TEMPERATURE=0.25
-LLM_MAX_TOKENS=4096            # reasoning trace + answer share this budget
+REASONING_EFFORT=medium        # chat template effort; xhigh loops on big generation
+LLM_MAX_TOKENS=32768           # reasoning trace + answer share this budget
 LLM_TIMEOUT=180
-LLM_MAX_MODEL_LEN=32768        # llama.cpp -c
+LLM_MAX_MODEL_LEN=131072       # llama.cpp -c
+KV_CACHE_TYPE_K=q8_0           # KV cache quantization (halves KV vs f16)
+KV_CACHE_TYPE_V=q8_0
+CONTEXT_COMPRESS_AT=0.8        # compress history at 80% of LLM_NUM_CTX (cumulative)
 
 # Embeddings (local in-process)
 EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
@@ -334,7 +339,7 @@ AUTO_FETCH_SKIP_DOMAINS=google.com,youtube.com,facebook.com,x.com,twitter.com,in
 EMBED_CACHE_MAX=5000           # max entries in embedding cache
 
 # Agent loop
-MAX_AGENT_STEPS=6                # max tool-call turns per run
+MAX_AGENT_STEPS=10               # max tool-call turns per run
 
 # Memory
 MEMORY_DIR=advanced_memory
@@ -585,7 +590,7 @@ user query
 │      │            │                                          │
 │      └────────────┘  tool result appended to messages        │
 │                                                              │
-│   capped at MAX_AGENT_STEPS (default 6); empty output gets  │
+│   capped at MAX_AGENT_STEPS (default 10); empty output gets  │
 │   one AGENT_NUDGE retry; bad args fed back as tool result    │
 └──────────────────────────────────────────────────────────────┘
                     │
@@ -632,7 +637,7 @@ parameters instead of failing on a missing one.
 ### 14.3 Loop algorithm (`agent.run`)
 
 1. `messages = [system(catalog), user(query)]`.
-2. For `step` in `1..MAX_AGENT_STEPS` (default 6):
+2. For `step` in `1..MAX_AGENT_STEPS` (default 10):
    - `text, calls, info = llm.chat(messages, llm)`.
    - Reasoning is always on: `llm.chat()` accumulates `reasoning_content`,
      prints it in dim text, and exposes it as `info["reasoning"]`. Only
@@ -731,7 +736,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    start(["step N of MAX_AGENT_STEPS"]) --> rounds{"research_rounds >= RESEARCH_ROUND_LIMIT?"}
+    start(["step N of MAX_AGENT_STEPS"]) --> rounds{"research_rounds >= limit or last step?"}
     rounds -->|yes| force["Append AGENT_FINALIZE, one LLM call"] --> done(["answer"])
     rounds -->|no| chat["llm.chat()"]
     chat -->|"timeout / connection error"| stop1(["stop with error"])
@@ -748,7 +753,7 @@ flowchart TD
     brk -->|yes| stop3(["stop: model stuck"])
     brk -->|no| fetch["Auto-fetch + adaptive wave (§14.7)"]
     fetch --> append["Append assistant message + tool results"]
-    append --> ctx["Digest old results, compress if > 50% of context (§14.9)"]
+    append --> ctx["Digest old results, compress if ≥80% of LLM_NUM_CTX (§14.9)"]
     ctx --> fin{"final_answer called?"}
     fin -->|yes| done
     fin -->|no| start
@@ -801,7 +806,8 @@ flowchart LR
 
 ### 14.9 Context management
 
-Three stages keep the prompt bounded on a 262K window.
+Three stages keep the prompt bounded within the served context window
+(64K for llama.cpp by default; 262K native for MLX).
 
 ```mermaid
 flowchart TD
@@ -810,11 +816,16 @@ flowchart TD
     hist --> dig{"Step older than MESSAGE_DIGEST_AFTER steps back?"}
     dig -->|no| keep(["kept verbatim"])
     dig -->|yes| dig2["Tool results of that step become one-line digests of MESSAGE_DIGEST_MAX_CHARS"]
-    dig2 --> comp{"Prompt tokens > 50% of LLM_NUM_CTX?"}
+    dig2 --> comp{"Cumulative prompt tokens ≥ 80% of LLM_NUM_CTX?"}
     comp -->|no| keep
     comp -->|yes| sum["LLM summarizes the old messages into one message"]
     sum --> bounded(["history stays bounded"])
 ```
+
+Compression (`_compress_messages`) summarizes everything between the system
+prompt and the last 2 messages into a single message once cumulative prompt
+tokens (summed across steps, not single-prompt occupancy) reach
+`CONTEXT_COMPRESS_AT` (default 0.8) of `LLM_NUM_CTX`.
 
 ### 14.10 Quality add-ons
 

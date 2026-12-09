@@ -16,12 +16,11 @@ LLM_BACKEND = os.getenv("LLM_BACKEND", _detect_backend()).lower()
 _DEFAULT_MODELS = {
     # MLX-only 4-bit conversion.
     "mlx": "Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit",
-    # llama.cpp serves GGUF files directly. Defaults to the local Q4_K_M
-    # download; override with LLM_MODEL (a .gguf path, or an HF repo id that
-    # llama-server can pull with -hf). llama-server serves the model under this
-    # exact string when no --alias is given, so the agent and scripts/serve.sh
-    # agree without extra flags.
-    "llamacpp": str(Path.home() / ".local" / "models" / "Qwen3.5-9B-Q4_K_M.gguf"),
+    # llama.cpp serves GGUF files directly. Defaults to the Q2_0 ternary build
+    # of PrismML's Ternary Bonsai 2.5 27B, which stock llama.cpp (b11556+)
+    # pulls with -hf and caches under LLAMA_CACHE. Override with LLM_MODEL
+    # (a .gguf path, or another HF repo id[:quant]).
+    "llamacpp": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF:Q2_0",
 }
 if LLM_BACKEND not in _DEFAULT_MODELS:
     raise SystemExit(
@@ -29,6 +28,9 @@ if LLM_BACKEND not in _DEFAULT_MODELS:
     )
 
 LLM_MODEL = os.getenv("LLM_MODEL", _DEFAULT_MODELS[LLM_BACKEND])
+# Exact GGUF filename to pin inside an HF repo (read by scripts/serve.sh).
+# Empty lets llama.cpp resolve the :quant suffix itself.
+LLM_HF_FILE = os.getenv("LLM_HF_FILE", "")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:8080/v1")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "not-needed")
 # Served context window. MLX uses the model's native 262K (no server flag);
@@ -38,10 +40,18 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "not-needed")
 LLM_MAX_MODEL_LEN = int(
     os.getenv(
         "LLM_MAX_MODEL_LEN",
-        "32768" if LLM_BACKEND == "llamacpp" else "262144",
+        "131072" if LLM_BACKEND == "llamacpp" else "262144",
     )
 )
 LLM_NUM_CTX = int(os.getenv("LLM_NUM_CTX", str(LLM_MAX_MODEL_LEN)))
+# KV cache element types (llama-server -ctk/-ctv via scripts/serve.sh).
+# q8_0 halves the KV footprint vs the f16 default at negligible quality
+# cost; also used by memtrack for KV size accounting.
+KV_CACHE_TYPE_K = os.getenv("KV_CACHE_TYPE_K", "q8_0").lower()
+KV_CACHE_TYPE_V = os.getenv("KV_CACHE_TYPE_V", "q8_0").lower()
+# Summarize older history once cumulative prompt tokens (summed across
+# steps, not single-prompt occupancy) reach this fraction of LLM_NUM_CTX.
+CONTEXT_COMPRESS_AT = float(os.getenv("CONTEXT_COMPRESS_AT", "0.8"))
 
 # Embeddings: in-process HuggingFace sentence-transformers (no external server needed).
 EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
@@ -52,8 +62,12 @@ EMBED_CACHE_MAX = int(os.getenv("EMBED_CACHE_MAX", "5000"))
 # trace into `reasoning_content` and the direct answer/tool call into `content`,
 # but both count against the completion budget — the trace can be hundreds of
 # tokens, so the cap leaves room for thinking plus a full answer.
-LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "4096"))
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "32768"))
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.25"))
+# Chat-template reasoning effort forwarded per request (create_llm).
+# xhigh (template default) loops on long generation tasks; medium keeps
+# reasoning brief. "none"/"off" omits the parameter (server default).
+REASONING_EFFORT = os.getenv("REASONING_EFFORT", "medium").lower()
 # Dedicated LLM timeout in seconds (separate from HTTP fetch timeout).
 LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "180"))
 
@@ -141,7 +155,7 @@ MEMORY_TOP_K = int(os.getenv("MEMORY_TOP_K", "5"))
 MEMORY_SIMILARITY_THRESHOLD = float(os.getenv("MEMORY_SIMILARITY_THRESHOLD", "0.35"))
 
 # Agent loop (custom tool-calling loop in agent.py)
-MAX_AGENT_STEPS = int(os.getenv("MAX_AGENT_STEPS", "6"))
+MAX_AGENT_STEPS = int(os.getenv("MAX_AGENT_STEPS", "10"))
 # After this many rounds whose search/fetch tools actually returned content,
 # stop letting the model open another research round and force it to write the
 # final answer. Weak models otherwise keep chaining search/fetch rounds until
@@ -338,3 +352,16 @@ SANDBOX_ENABLED = os.getenv("SANDBOX_ENABLED", "0") == "1"
 SANDBOX_TIMEOUT = int(os.getenv("SANDBOX_TIMEOUT", "10"))
 SANDBOX_MAX_OUTPUT_CHARS = int(os.getenv("SANDBOX_MAX_OUTPUT_CHARS", "4000"))
 SANDBOX_MEMORY_MB = int(os.getenv("SANDBOX_MEMORY_MB", "1024"))
+
+# File tools (tools/file_tools.py): read/write/edit confined to
+# FILE_WORKSPACE_DIR (default: <project root>/workspace, gitignored —
+# pinned to the project root regardless of the agent's cwd, but still
+# its own directory, not the repo root holding .env/source); see
+# security.resolve_workspace_path.
+FILE_WORKSPACE_DIR = os.getenv(
+    "FILE_WORKSPACE_DIR",
+    str(Path(__file__).resolve().parent.parent / "workspace"),
+)
+FILE_MAX_CHARS = int(os.getenv("FILE_MAX_CHARS", "20000"))
+FILE_MAX_WRITE_CHARS = int(os.getenv("FILE_MAX_WRITE_CHARS", "200000"))
+FILE_LIST_MAX = int(os.getenv("FILE_LIST_MAX", "200"))

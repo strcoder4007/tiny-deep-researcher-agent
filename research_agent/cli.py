@@ -19,7 +19,7 @@ try:
 except Exception:  # pragma: no cover - older langsmith
     wait_for_all_tracers = None
 
-from . import config, logutil, report
+from . import config, logutil, report, traffic
 from .agent import run
 from .memory import ConversationMemory
 
@@ -28,6 +28,7 @@ EXAMPLE_QUERIES = [
     "I have a budget of $2,500 to build a local AI workstation for running 30B-70B quantized language models. Research the optimal CPU, GPU, RAM, motherboard, SSD, cooling, and power supply. Compare at least three complete builds, estimate real-world inference speeds, upgrade paths, energy consumption, and cost per token generated. Recommend the best value configuration for the next five years.",
     "What are the new open source llms released this week?",
     "Design a local-first AI coding assistant capable of serving 100 concurrent users on a single RTX 4090. Compare llama.cpp, SGLang, TensorRT-LLM, and ExLlamaV2, covering KV cache management, continuous batching, speculative decoding, memory usage, latency, throughput, and deployment architecture. End with a production-ready recommendation and implementation roadmap.",
+    "Make a simple snake game in html and save it in the workspace.",
 ]
 
 
@@ -93,7 +94,7 @@ def _print_result(
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
-    if not result.get("streamed"):
+    if not result.get("streamed") and result.get("answer"):
         print()
         print(logutil.agent(""))
         print(logutil.cyan(result.get("answer", "")))
@@ -161,7 +162,15 @@ def main(argv: Optional[list] = None) -> int:
 
     if args.query:
         query = " ".join(args.query).strip()
-        result, report_path = _run_once(query, args)
+        try:
+            result, report_path = _run_once(query, args)
+        except Exception as exc:
+            print(
+                logutil.error(f"error: {type(exc).__name__}: {exc}"),
+                file=sys.stderr,
+            )
+            _finish()
+            return 1
         _print_result(result, args.json, report_path)
         _finish()
         return 0
@@ -189,7 +198,22 @@ def main(argv: Optional[list] = None) -> int:
             _finish()
             return 0
         turn += 1
-        result, report_path = _run_once(query, args, history)
+        try:
+            result, report_path = _run_once(query, args, history)
+        except KeyboardInterrupt:
+            traffic.close()
+            logutil.close_log()
+            print(logutil.dim("\ninterrupted — session kept, type your next query"))
+            continue
+        except Exception as exc:
+            traffic.close()
+            logutil.close_log()
+            print(
+                logutil.error(
+                    f"error: {type(exc).__name__}: {exc} — session kept"
+                )
+            )
+            continue
         _print_result(result, False, report_path)
 
 
