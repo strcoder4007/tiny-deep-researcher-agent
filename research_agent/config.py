@@ -59,6 +59,12 @@ LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "180"))
 
 # Search/fetch settings
 SEARCH_RESULTS_PER_QUERY = int(os.getenv("SEARCH_RESULTS_PER_QUERY", "5"))
+# You.com Search API (https://ydc-index.io/v1/search). With a key configured,
+# `auto` tries You.com first and falls back to DuckDuckGo/Bing on error/empty.
+# SEARCH_PROVIDER: auto | you | ddg.
+YDC_API_KEY = os.getenv("YDC_API_KEY", "")
+YDC_SEARCH_URL = os.getenv("YDC_SEARCH_URL", "https://ydc-index.io/v1/search")
+SEARCH_PROVIDER = os.getenv("SEARCH_PROVIDER", "auto").lower()
 # DuckDuckGo throttles bursts of queries per IP and answers "No results
 # found." instead of an error; one retry after a short pause usually clears it
 # (HLD §13.17). Kept deliberately small: more requests make the throttle worse.

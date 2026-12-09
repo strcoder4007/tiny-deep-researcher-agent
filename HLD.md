@@ -110,15 +110,17 @@ Unlike the original sub-agent design, there are **no** `Annotated[..., operator.
 
 `create_llm()` in `tools/base.py` instantiates `ReasoningChatOpenAI` against `LLM_BASE_URL` with `max_retries=2`. `ChatOpenAI` deliberately drops non-standard provider fields, so the subclass re-attaches `reasoning_content` to `additional_kwargs`; `llm.chat()` accumulates and displays it and records it in `info["reasoning"]`. `message.content` is untouched, so tool-call parsing is unaffected. Embeddings are cached in-process via `CachingEmbeddings`. The agent code is backend-agnostic: the backend only decides the default model and how `scripts/serve.sh` starts the server.
 
-### 4.2 Search: DuckDuckGo (`ddgs`) with Bing fallback
+### 4.2 Search: You.com → DuckDuckGo → Bing
 
-`run_ddg_search()` in `tools/base.py` queries DuckDuckGo via the `ddgs` library (text or news, depending on `SEARCH_TIME_LIMIT`). Results are normalized to `{url, title, snippet, published_at}`. A thread-local DDGS session singleton (`_get_ddg_session()`) is reused across calls to avoid creating new sessions per search.
+`run_web_search()` in `tools/base.py` (aliased as `run_ddg_search` for older imports) resolves a search through three providers:
 
-Some networks cannot reach DuckDuckGo at all; every request ends in a connection-level `TimeoutException` (not a "no results" throttle). On such a timeout `run_ddg_search()` stops retrying the remaining DDG backends and falls back to Bing's HTML results (`_bing_text`), decoding Bing's `/ck/a?...&u=a1<base64>` redirects. A failed DDG cycle also marks DDG down for `SEARCH_FALLBACK_COOLDOWN` seconds, so later searches skip the timeout entirely. Set `SEARCH_FALLBACK=0` to disable the fallback.
+1. **You.com Search API** — used first when `YDC_API_KEY` is set (`SEARCH_PROVIDER=auto`). `_you_text()` POSTs `{query, count, freshness, extraction: {extraction_mode: "highlights"}}` to `YDC_SEARCH_URL`, then normalizes `results.web` to `{url, title, snippet, published_at}` (`page_age` → `published_at`, `description` → snippet, first highlight when there is no description). Time filters map `d/w/m/y` to `day/week/month/year`. Set `SEARCH_PROVIDER=you` to require it or `ddg` to skip it.
+2. **DuckDuckGo** — the `ddgs` library, with a thread-local session singleton (`_get_ddg_session()`). Networks that block DDG fail with a connection-level `TimeoutException` (not a "no results" throttle); that aborts the remaining DDG backends immediately.
+3. **Bing** — `_bing_text()` parses `li.b_algo` results, decodes `/ck/a?...&u=a1<base64>` redirects, pins `mkt=en-US` (otherwise Bing can answer from a regional news index), and maps freshness to `filters=ex1:"ezN"`. A failed DDG cycle marks DDG down for `SEARCH_FALLBACK_COOLDOWN` seconds so later searches skip the timeout. `SEARCH_FALLBACK=0` disables the Bing step.
 
 `web_search_batch()` in `tools/web_search.py` runs multiple queries in parallel via `ThreadPoolExecutor`.
 
-> The original design specified `s.jina.ai` and `brave` fallbacks. Bing covers the unreachable-DDG case; those two are still **not** implemented.
+> The original design specified `s.jina.ai` and `brave` fallbacks; those two are still **not** implemented.
 
 ### 4.3 Fetch: trafilatura (parallel)
 
@@ -289,6 +291,8 @@ EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
 
 # Search / fetch
 SEARCH_RESULTS_PER_QUERY=5
+SEARCH_PROVIDER=auto           # auto | you | ddg
+YDC_API_KEY=                   # You.com key; enables the You.com provider
 SEARCH_ATTEMPTS=2              # retries per DDG backend
 SEARCH_FALLBACK=1              # Bing when DDG times out (1=on)
 SEARCH_FALLBACK_COOLDOWN=600   # skip DDG for N seconds after a timeout
@@ -345,7 +349,7 @@ tiny-deep-researcher/
 │   └── tools/
 │       ├── __init__.py     # @tool registry, auto-discovery, catalog, init_tools
 │       ├── base.py         # factories + helpers (was tools.py)
-│       ├── web_search.py   # web_search tool (DuckDuckGo)
+│       ├── web_search.py   # web_search tool (You.com/DDG/Bing)
 │       ├── fetch_page.py   # fetch_page tool (trafilatura)
 │       ├── memory_tools.py # recall_memory / remember tools
 │       └── finalize.py     # final_answer tool + sentinel
@@ -421,7 +425,7 @@ Current-loop items (details in §13.15+; legacy-pipeline items §13.1–§13.14 
 | Done | M2: memory-first follow-ups | ✅ |
 | Done | M3: memory dedup on write | ✅ |
 | P1 | Q1: fetch fallback for JS-heavy/blocked pages (reader proxy) | ⬜ |
-| Done | Q2: search backend fallback (Bing when DDG is unreachable) | ✅ |
+| Done | Q2: search providers (You.com; Bing when DDG is unreachable) | ✅ |
 | P1 | Q2b: additional search backends (s.jina.ai/brave) | ⬜ |
 | P1 | Q3: citation verification | ⬜ |
 | P1 | S5: two-model split (fast decider + strong synthesizer) | ⬜ |
@@ -490,8 +494,8 @@ Statuses verified against the code. Grouped by impact area: **Speed**,
   On empty trafilatura extraction, fall back to a reader proxy
   (`https://r.jina.ai/<url>`) before considering Playwright — no browser
   dependency. **Highest quality impact on this list.**
-- **Q2b. Search backend fallback beyond Bing** (port of 13.6) — *Where:*
-  `run_ddg_search`. Bing HTML already covers the unreachable-DDG case; add
+- **Q2b. Additional search backends** (port of 13.6) — *Where:*
+  `run_web_search`. You.com and the Bing fallback cover the main cases; add
   `s.jina.ai` / `brave` when more coverage is needed.
 - **Q3. Citation verification** (port of 13.8) — post-answer HEAD-check of
   cited URLs; flag dead/hallucinated sources in the report.
@@ -551,7 +555,7 @@ user query
 └──────────────────────────────────────────────────────────────┘
                     │
                     ▼
-   DuckDuckGo (ddgs, Bing fallback) · trafilatura · Chroma (./advanced_memory/)
+   You.com / DuckDuckGo (Bing fallback) · trafilatura · Chroma (./advanced_memory/)
    LLM: OpenAI /v1 at LLM_BASE_URL (mlx_lm.server / llama.cpp)
 ```
 
@@ -560,7 +564,7 @@ user query
 | File | Role |
 |---|---|
 | `research_agent/tools/__init__.py` | `@tool` decorator, `TOOL_REGISTRY`, submodule auto-discovery, `build_catalog()`, `init_tools()`/`get_shared()` |
-| `research_agent/tools/base.py` | Original factories + helpers (was `tools.py`): `build_tools`, `run_ddg_search`, `fetch_url`, `_extract_json_object`, `count_tokens`, … |
+| `research_agent/tools/base.py` | Original factories + helpers (was `tools.py`): `build_tools`, `run_web_search` (alias `run_ddg_search`), `fetch_url`, `_extract_json_object`, `count_tokens`, … |
 | `research_agent/tools/web_search.py` | `web_search(query, max_results=8)` → `[{url, title, snippet}]` |
 | `research_agent/tools/fetch_page.py` | `fetch_page(url)` → `{url, title, text}` or error dict |
 | `research_agent/tools/memory_tools.py` | `recall_memory(query, top_k=5)`, `remember(text, title="")` |
@@ -637,7 +641,8 @@ flowchart LR
         fp --> base
         mt --> mem
     end
-    base --> ddg[("DuckDuckGo (ddgs)")]
+    base --> ydc[("You.com Search API (optional)")]
+    base --> ddg[("DuckDuckGo (ddgs) / Bing fallback")]
     base --> web[("Web pages (urllib + trafilatura)")]
     base --> hf[("MiniLM embeddings, in-process")]
     llm --> srv[("LLM server :8080 — mlx_lm.server or llama.cpp")]
@@ -655,7 +660,7 @@ sequenceDiagram
     participant L as llm.chat()
     participant S as LLM server
     participant T as TOOL_REGISTRY
-    participant D as DuckDuckGo
+    participant D as Search (You.com / DDG / Bing)
     participant W as Web pages
     participant C as Chroma
 

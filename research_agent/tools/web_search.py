@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .. import config
 from . import tool
-from .base import run_ddg_search
+from .base import run_web_search
 
 # TTL in-memory cache: (query, max_results, since_days, time_limit) -> (timestamp, results).
 _CACHE: Dict[Tuple[str, int, int, Optional[str]], Tuple[float, List[Dict[str, str]]]] = {}
@@ -52,7 +52,7 @@ def _search_cached(query: str, max_results: int, since_days: int = 0, time_limit
             return hit[1]
     results = [
         {"url": r["url"], "title": r["title"], "snippet": r["snippet"]}
-        for r in run_ddg_search(query, max_results=max_results, since_days=since_days, time_limit=time_limit)
+        for r in run_web_search(query, max_results=max_results, since_days=since_days, time_limit=time_limit)
     ]
     if cached_ok:
         _CACHE[key] = (time.time(), results)
@@ -61,11 +61,12 @@ def _search_cached(query: str, max_results: int, since_days: int = 0, time_limit
 
 @tool
 def web_search(query: str, max_results: int = config.SEARCH_RESULTS_PER_QUERY, since_days: int = 0, time_limit: Optional[str] = None) -> List[Dict[str, str]]:
-    """Search the web with DuckDuckGo and return matching pages.
+    """Search the web and return matching pages.
 
-    For time-sensitive queries (e.g. "this week", "last 7 days"), set
-    since_days=7 to filter results to the last 7 days.  time_limit
-    accepts DuckDuckGo time filters: "d" (day), "w" (week), "m" (month), "y" (year).
+    Uses You.com when YDC_API_KEY is configured, otherwise DuckDuckGo with a
+    Bing fallback. For time-sensitive queries (e.g. "this week", "last 7
+    days"), set since_days=7 to filter results to the last 7 days. time_limit
+    accepts "d" (day), "w" (week), "m" (month), "y" (year).
     """
     if since_days == 0 and time_limit is None:
         detected_days, detected_limit = _detect_time_sensitive(query)
@@ -78,7 +79,7 @@ def web_search(query: str, max_results: int = config.SEARCH_RESULTS_PER_QUERY, s
 
 @tool
 def web_search_batch(queries: List[str], max_results: int = config.SEARCH_RESULTS_PER_QUERY, since_days: int = 0, time_limit: Optional[str] = None) -> List[Dict[str, str]]:
-    """Run multiple DuckDuckGo searches in parallel and return all results."""
+    """Run multiple web searches in parallel and return all results."""
     results: List[Dict[str, str]] = []
 
     def _search(q: str) -> List[Dict[str, str]]:

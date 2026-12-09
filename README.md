@@ -13,7 +13,9 @@ The LLM runs locally behind an **OpenAI-compatible server**: `mlx_lm.server`
 on Apple Silicon, or **llama.cpp** (`llama-server`) for a GGUF file everywhere
 else. Reasoning is always on: the thinking trace stays separate from
 the answer/tool call and is printed in dim text each step. Embeddings run
-**in-process** via HuggingFace sentence-transformers. No cloud APIs, no Ollama.
+**in-process** via HuggingFace sentence-transformers. The model and embeddings
+stay local; web search leaves the machine (DuckDuckGo/Bing, or You.com when
+`YDC_API_KEY` is set). No Ollama.
 
 ## Prerequisites
 
@@ -118,7 +120,7 @@ user query
 └──────────────────────────────────────────────────────────────┘
                     │
                     ▼
-   external world: DuckDuckGo (Bing fallback) · trafilatura · Chroma
+   external world: You.com / DuckDuckGo (Bing fallback) · trafilatura · Chroma
    LLM: mlx_lm.server / llama.cpp (OpenAI-compatible /v1, localhost:8080)
 ```
 
@@ -128,7 +130,7 @@ user query
   `web_search_batch`, `fetch_page`, `fetch_pages`, `recall_memory`,
   `remember`, `final_answer`.
 - **tools/base.py** — the original factories + helpers (`build_tools`,
-  `run_ddg_search`, `fetch_url`, `_extract_json_object`, `count_tokens`, …),
+  `run_web_search`, `fetch_url`, `_extract_json_object`, `count_tokens`, …),
   re-exported from `research_agent.tools`.
 - **llm.py** — builds the system prompt from the tool catalog and parses the
   single-JSON tool call (`_extract_json_object` tolerates code fences).
@@ -156,7 +158,7 @@ user query
 | LLM client | `ReasoningChatOpenAI` (a `ChatOpenAI` subclass that keeps `reasoning_content`) pointed at the local server |
 | Embeddings | `sentence-transformers/all-MiniLM-L6-v2` in-process via `langchain_huggingface` (384d) |
 | Vector DB | Chroma (persisted to `./advanced_memory/`) |
-| Search | DuckDuckGo (`ddgs`), Bing HTML fallback when DDG is unreachable |
+| Search | You.com Search API (when `YDC_API_KEY` is set), DuckDuckGo (`ddgs`), Bing HTML fallback |
 | Fetch | `trafilatura` (clean markdown, tables) + `pypdf` for PDFs |
 | Tracing | LangSmith (optional) |
 
@@ -187,6 +189,9 @@ EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
 
 # Search / fetch
 SEARCH_RESULTS_PER_QUERY=5
+SEARCH_PROVIDER=auto          # auto | you | ddg
+YDC_API_KEY=                  # You.com key; makes You.com the primary search
+# YDC_SEARCH_URL=https://ydc-index.io/v1/search
 SEARCH_ATTEMPTS=2             # retries per DDG backend
 SEARCH_FALLBACK=1             # use Bing when DDG times out (1 = on)
 SEARCH_FALLBACK_COOLDOWN=600  # skip DDG for N seconds after a timeout
@@ -275,7 +280,7 @@ tiny-deep-researcher/
 │   ├── tools/
 │   │   ├── __init__.py     # @tool registry, auto-discovery, catalog, init_tools
 │   │   ├── base.py         # original factories + helpers (was tools.py)
-│   │   ├── web_search.py   # web_search tool (DuckDuckGo, Bing fallback)
+│   │   ├── web_search.py   # web_search tool (You.com / DDG / Bing fallback)
 │   │   ├── fetch_page.py   # fetch_page tool (trafilatura)
 │   │   ├── fetch_pages.py  # fetch_pages tool (parallel fetch)
 │   │   ├── code_sandbox.py # run_python tool (opt-in, SANDBOX_ENABLED=1)

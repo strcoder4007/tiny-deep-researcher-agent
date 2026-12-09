@@ -34,7 +34,7 @@ backend-agnostic; only the default model and `scripts/serve.sh` differ.
 | Embeddings | `langchain_huggingface.HuggingFaceEmbeddings` (in-process) |
 | Vector DB | Chroma (persisted to `./advanced_memory/`) |
 | Text splitting | `RecursiveCharacterTextSplitter` (chunk=1000, overlap=100) |
-| Search | DuckDuckGo (`ddgs`), Bing HTML fallback when DDG is unreachable |
+| Search | You.com Search API (when `YDC_API_KEY` is set), DuckDuckGo (`ddgs`), Bing HTML fallback |
 | HTML fetching | `trafilatura` (clean markdown output) |
 | Tracing | LangSmith (optional, via env vars) |
 | Configuration | `.env` + `config.py` |
@@ -67,7 +67,7 @@ tiny-deep-researcher/
 │   └── tools/
 │       ├── __init__.py     # @tool registry, auto-discovery, catalog, init_tools
 │       ├── base.py         # factories + helpers (was tools.py)
-│       ├── web_search.py   # web_search / web_search_batch (DuckDuckGo + Bing fallback)
+│       ├── web_search.py   # web_search / web_search_batch (You.com/DDG/Bing)
 │       ├── fetch_page.py   # fetch_page tool (trafilatura)
 │       ├── fetch_pages.py  # fetch_pages tool (parallel fetch)
 │       ├── code_sandbox.py # run_python tool (opt-in, SANDBOX_ENABLED=1)
@@ -186,7 +186,8 @@ llama-server \
 All env-read constants live in `config.py`; edit `.env` directly. Key keys:
 `LLM_BACKEND`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_TIMEOUT`,
 `LLM_MAX_TOKENS`, `LLM_MAX_MODEL_LEN`, `EMBED_MODEL`,
-`SEARCH_RESULTS_PER_QUERY`, `SEARCH_FALLBACK`, `SEARCH_FALLBACK_COOLDOWN`,
+`SEARCH_RESULTS_PER_QUERY`, `SEARCH_PROVIDER`, `YDC_API_KEY`,
+`SEARCH_FALLBACK`, `SEARCH_FALLBACK_COOLDOWN`,
 `REQUEST_TIMEOUT`, `MAX_PAGE_CHARS`,
 `MAX_AGENT_STEPS`, `RESEARCH_ROUND_LIMIT`, `AUTO_FETCH_TOP_N`,
 `AUTO_FETCH_SKIP_DOMAINS`, `PREFERRED_DOMAINS`, `RETRIEVE_TOP_K`,

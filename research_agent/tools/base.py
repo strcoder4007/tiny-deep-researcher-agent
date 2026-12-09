@@ -463,8 +463,61 @@ def _bing_text(
     return []
 
 
+def _you_text(
+    query: str, max_results: int, timelimit: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Query the You.com Search API and normalize its web results."""
+    if not config.YDC_API_KEY:
+        raise RuntimeError("YDC_API_KEY is not set")
+    payload: Dict[str, Any] = {
+        "query": query,
+        "count": max(1, min(max_results, 100)),
+        "extraction": {"extraction_mode": "highlights"},
+    }
+    freshness = {"d": "day", "w": "week", "m": "month", "y": "year"}.get(
+        timelimit or ""
+    )
+    if freshness:
+        payload["freshness"] = freshness
+    req = urllib.request.Request(
+        config.YDC_SEARCH_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "X-API-Key": config.YDC_API_KEY,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": _BROWSER_UA,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=config.REQUEST_TIMEOUT) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    items = ((data.get("results") or {}).get("web")) or []
+    results: List[Dict[str, Any]] = []
+    for item in items:
+        url = str(item.get("url") or "")
+        if not url.startswith(("http://", "https://")):
+            continue
+        # `description` is a short abstract; highlights are the extracted
+        # passages. The agent auto-fetches the page anyway, so keep the snippet
+        # short and use the first highlight only when there is no description.
+        snippet = item.get("description") or ""
+        if not snippet:
+            highlights = (item.get("contents") or {}).get("highlights") or []
+            snippet = highlights[0] if highlights else ""
+        results.append(
+            {
+                "url": url,
+                "title": str(item.get("title") or "").strip(),
+                "snippet": str(snippet).strip(),
+                "published_at": _normalize_date_str(item.get("page_age")),
+            }
+        )
+    return results
+
+
 @traceable(run_type="tool", name="Web Search")
-def run_ddg_search(
+def run_web_search(
     query: str,
     max_results: int,
     since_days: int = 0,
@@ -472,9 +525,9 @@ def run_ddg_search(
     date_to: Optional[str] = None,
     time_limit: Optional[str] = None,
 ) -> List[Dict[str, str]]:
-    # A `since_days` window only takes effect through the real DDG time
-    # filter (timelimit); an "after:" operator in the query text is
-    # ignored by DDG and leaves the search unfiltered (stale results).
+    # A `since_days` window only takes effect through the engine's own time
+    # filter (timelimit/freshness); an "after:" operator in the query text is
+    # ignored by DDG and can leave the search unfiltered (stale results).
     effective_limit = time_limit or _days_to_timelimit(since_days)
     search_query = _inject_date_filters(
         query,
@@ -482,6 +535,23 @@ def run_ddg_search(
         date_from=date_from,
         date_to=date_to,
     )
+
+    # Provider order: You.com (when a key is configured) -> DuckDuckGo ->
+    # Bing. SEARCH_PROVIDER=you makes You.com the only backend; `ddg` skips it.
+    provider = config.SEARCH_PROVIDER
+    if provider in ("auto", "you"):
+        if config.YDC_API_KEY:
+            try:
+                you_results = _you_text(search_query, max_results, effective_limit)
+            except Exception:
+                if provider == "you":
+                    raise
+            else:
+                if you_results or provider == "you":
+                    return you_results
+        elif provider == "you":
+            raise RuntimeError("SEARCH_PROVIDER=you but YDC_API_KEY is not set")
+
     search = _get_ddg_session()
     results: List[Dict[str, Any]] = []
     ddg_error: Optional[Exception] = None
@@ -526,6 +596,10 @@ def run_ddg_search(
             }
         )
     return cleaned
+
+
+# Older imports and docs used this name; keep it working.
+run_ddg_search = run_web_search
 
 
 def _parse_reddit_json(raw: str, url: str) -> Tuple[str, str]:
