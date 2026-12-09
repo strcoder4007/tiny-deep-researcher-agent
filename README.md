@@ -147,6 +147,29 @@ user query
   network and writes confined to a temp dir. It refuses to run when no
   isolation wrapper (`sandbox-exec` on macOS, `unshare` on Linux) is available.
 
+## Memory
+
+The agent has two memory layers:
+
+**Conversation memory (short-term).** The CLI keeps the last 10 query/answer
+turns in the running process and compresses older turns into a rolling summary
+(last ~2000 chars), so a long session does not grow the prompt linearly.
+Short/deictic follow-ups ("what about the price?", "and the specs?") trigger an
+automatic `recall_memory` before the model answers. This memory is **lost when
+the process exits**.
+
+**Long-term memory (persistent).** Chroma is persisted to `./advanced_memory/`
+(collection `research_memory`) and embedded locally with MiniLM. It is used
+through two tools:
+
+- `remember(text, title)` — store a note (chunks of `CHUNK_SIZE`, deduplicated).
+- `recall_memory(query, top_k)` — retrieve similar chunks with a small recency
+  boost, filtered by `MEMORY_SIMILARITY_THRESHOLD`.
+
+After any run that used `web_search`, the final answer is saved automatically,
+so later sessions start from prior research. Texts shorter than
+`MEMORY_MIN_CHARS` are skipped. There is no UI to list or delete memories yet.
+
 ## Tech Stack
 
 | Layer | Technology |
@@ -210,10 +233,13 @@ MESSAGE_DIGEST_AFTER=2        # keep this many steps of tool results verbatim
 AUTO_FETCH_SKIP_DOMAINS=google.com,youtube.com,reddit.com
 PREFERRED_DOMAINS=arxiv.org,nature.com,docs.python.org
 
-# Memory
+# Memory (persisted Chroma store + in-process conversation history)
 MEMORY_DIR=advanced_memory
-CHUNK_SIZE=1000
+MEMORY_TOP_K=5                # chunks returned by recall_memory
+MEMORY_MIN_CHARS=200          # shorter texts are not stored
 MEMORY_SIMILARITY_THRESHOLD=0.35
+CHUNK_SIZE=1000
+CHUNK_OVERLAP=100
 
 # Page-level retrieval (0 disables and appends raw page text)
 RETRIEVE_TOP_K=8
