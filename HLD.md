@@ -122,9 +122,11 @@ Unlike the original sub-agent design, there are **no** `Annotated[..., operator.
 
 > The original design specified `s.jina.ai` and `brave` fallbacks; those two are still **not** implemented.
 
-### 4.3 Fetch: trafilatura (parallel)
+### 4.3 Fetch: trafilatura + reader fallback (parallel)
 
-`fetch_url()` in `tools/base.py` uses `trafilatura.fetch_url()` then `trafilatura.extract()` with `output_format="markdown"`, `favor_precision=True`, `include_comments=False`, `include_tables=False`. Output is truncated to `MAX_PAGE_CHARS` (default 5000). The download timeout is set via the trafilatura config object (`DEFAULT` / `DOWNLOAD_TIMEOUT`), compatible with trafilatura ≥ 2.1 which removed the `timeout` kwarg.
+`fetch_url()` in `tools/base.py` downloads with a browser UA (`_download`, which also handles gzip/br/deflate and PDFs), then extracts markdown with `trafilatura.extract(..., include_tables=True)`. Output is truncated to `MAX_PAGE_CHARS` (default 5000). Redirect targets and the original URL are checked against `BLOCK_PRIVATE_URLS` (SSRF guard), and zero-width/bidi/control characters are stripped before the text enters the prompt.
+
+When extraction returns nothing (JS-heavy or blocked page), `_reader_fetch()` retries the URL through `FETCH_READER_PROXY` (default `https://r.jina.ai/`). If that also fails, the agent substitutes the search provider's extracted highlights (`search-highlights`) instead of dropping the source.
 
 Multiple URLs are fetched concurrently via `ThreadPoolExecutor` in `fetch_pages()` (`tools/fetch_pages.py`). After `web_search` results arrive, the top `AUTO_FETCH_TOP_N` URLs per search are auto-fetched in parallel.
 
@@ -157,6 +159,13 @@ After extraction, `_dedupe_facts()` performs **cross-source fact deduplication**
 ### 4.6 Fetch timeout configuration (trafilatura ≥ 2.1)
 
 `trafilatura.fetch_url()` no longer accepts a `timeout` keyword (removed in trafilatura 2.1 — passing it raises `TypeError`, which previously was swallowed and made **every** fetch fail silently). The download timeout is now set via the trafilatura config object (`DEFAULT` / `DOWNLOAD_TIMEOUT`) in `fetch_url()`.
+
+### 4.7 Citations, reports, security, traffic log
+
+- **Citations** (`citations.py`) — `extract_urls()` handles markdown links and balanced parentheses (Wikipedia URLs); `collect_sources()` gathers `{url,title}` from search/fetch steps; `verify_url()` HEADs each URL (ranged GET fallback) and `finalize_answer()` replaces a model-written `## Sources` section with a checked `## References` list. `CITATION_CHECK=0` skips verification.
+- **Reports** (`report.py`) — `--report` renders YAML frontmatter, the answer, references and sources consulted. `REPORT_DIR` controls the default path.
+- **Security** (`security.py`) — `is_safe_public_url()` rejects localhost/private/link-local targets, `strip_invisible()` removes zero-width/bidi/control characters, and `wrap_untrusted()` delimits tool output with `<<<UNTRUSTED_TOOL_OUTPUT>>>` markers. The system prompt tells the model to treat that block as data.
+- **Traffic log** (`traffic.py`) — `TRAFFIC_LOG=1` writes `logs/traffic_<stamp>_<runid>.jsonl`, one JSON object per event (`run_start`, `llm_request`, `llm_response`, `search`, `tool_result`, `fetch`, `run_end`) with strings clipped to `TRAFFIC_MAX_CHARS`.
 
 ---
 
@@ -264,9 +273,12 @@ directly and needs no Python server environment.
 ### CLI Flags
 
 ```bash
-python -m research_agent            # interactive REPL
-python -m research_agent --verbose   # node-by-node timing (default)
-python -m research_agent --iterations 3
+python -m research_agent                       # interactive REPL
+python -m research_agent "query"                # one-shot
+python -m research_agent "query" --json         # machine-readable result
+python -m research_agent "query" --report       # markdown report
+python -m research_agent "query" --no-stream    # buffer the answer
+python -m research_agent "query" --max-steps 4  # override MAX_AGENT_STEPS
 ```
 
 ---
@@ -296,9 +308,22 @@ YDC_API_KEY=                   # You.com key; enables the You.com provider
 SEARCH_ATTEMPTS=2              # retries per DDG backend
 SEARCH_FALLBACK=1              # Bing when DDG times out (1=on)
 SEARCH_FALLBACK_COOLDOWN=600   # skip DDG for N seconds after a timeout
+MAX_INITIAL_SEARCHES=4         # first-turn search cap (duplicates dropped)
+SEARCH_HIGHLIGHT_CHARS=1200    # You.com passages kept as fetch fallback
 FETCH_CONCURRENCY=4            # max parallel fetches/searches
 REQUEST_TIMEOUT=15
 MAX_PAGE_CHARS=5000
+FETCH_READER_PROXY=https://r.jina.ai/  # retry extraction; "" disables
+BLOCK_PRIVATE_URLS=1           # SSRF guard
+
+# Citations / reports / traffic log
+CITATION_CHECK=1
+CITATION_CHECK_TIMEOUT=8
+MAX_CITATION_URLS=25
+REPORT_DIR=reports
+TRAFFIC_LOG=1
+TRAFFIC_LOG_DIR=logs
+TRAFFIC_MAX_CHARS=4000
 
 # Auto-fetch (automatic URL fetching from search results)
 AUTO_FETCH_TOP_N=3              # top URLs to auto-fetch per search (0=disable)
@@ -335,6 +360,8 @@ tiny-deep-researcher/
 ├── AGENTS.md               # Agent guide / project reference
 ├── README.md               # User-facing readme
 ├── requirements.txt
+├── requirements-dev.txt    # pytest
+├── tests/                  # offline test suite
 ├── .env                    # Configuration (edit directly)
 │
 ├── research_agent/
@@ -344,8 +371,12 @@ tiny-deep-researcher/
 │   ├── agent.py            # run() — custom tool-calling loop
 │   ├── llm.py              # system prompt + tool-call parsing
 │   ├── memory.py           # Chroma add/query, ConversationMemory
+│   ├── citations.py        # URL verification + References
+│   ├── report.py           # markdown report export
+│   ├── security.py         # SSRF guard, invisible text, untrusted markers
+│   ├── traffic.py          # per-run JSONL traffic log
 │   ├── logutil.py          # colors, previews, per-step tool-call logging
-│   ├── cli.py              # Interactive REPL (no report saving)
+│   ├── cli.py              # REPL + one-shot/--json/--report
 │   └── tools/
 │       ├── __init__.py     # @tool registry, auto-discovery, catalog, init_tools
 │       ├── base.py         # factories + helpers (was tools.py)
@@ -369,7 +400,11 @@ tiny-deep-researcher/
 and prints the model's reasoning trace in dim text under `[reasoning]`
 (reasoning is always on; the trace is never added to the message history).
 `agent.run()` logs per-step tool lines, a `memtrack` footer and a run summary,
-and mirrors everything to `logs/run_<sha1(query)[:10]>.log`.
+and mirrors everything to `logs/run_<sha1(query)[:10]>.log`. With
+`TRAFFIC_LOG=1` it also writes `logs/traffic_<stamp>_<runid>.jsonl`: one JSON
+object per event (`run_start`, `llm_request` with the full message list,
+`llm_response`, `search`, `tool_result`, `fetch`, `run_end`), clipped to
+`TRAFFIC_MAX_CHARS`, so a run can be replayed without the model.
 
 **LangSmith tracing** (opt-in via env, see §14.11):
 
@@ -418,19 +453,21 @@ Current-loop items (details in §13.15+; legacy-pipeline items §13.1–§13.14 
 | Done | S5: DDG search retry-with-backoff across backends (§13.17) | ✅ |
 | Done | S6: prompt-prefix stability + TTFT metric | ✅ |
 | Done | Q4: cross-source reconciliation in synthesis prompt | ✅ |
+| Done | Q1: fetch fallback (reader proxy + search highlights) | ✅ |
+| Done | Q3: citation verification + References | ✅ |
+| Done | Q5: markdown report export | ✅ |
+| Done | O1: JSONL traffic log | ✅ |
+| Done | Q6: SSRF guard + untrusted-content markers | ✅ |
 | Done | C1: context compression for long runs | ✅ |
 | Done | C2: conversation-memory summarization | ✅ |
 | P2 | C3: per-run token budget guard | ⬜ |
 | Done | M1: auto-remember research results to Chroma | ✅ |
 | Done | M2: memory-first follow-ups | ✅ |
 | Done | M3: memory dedup on write | ✅ |
-| P1 | Q1: fetch fallback for JS-heavy/blocked pages (reader proxy) | ⬜ |
 | Done | Q2: search providers (You.com; Bing when DDG is unreachable) | ✅ |
 | P1 | Q2b: additional search backends (s.jina.ai/brave) | ⬜ |
-| P1 | Q3: citation verification | ⬜ |
 | P1 | S5: two-model split (fast decider + strong synthesizer) | ⬜ |
-| P2 | Q5: markdown report export | ⬜ |
-| P3 | O1–O3: JSONL traffic log, Gradio UI, human-in-the-loop | ⬜ |
+| P3 | O2–O3: Gradio UI, human-in-the-loop | ⬜ |
 
 ---
 
@@ -463,7 +500,15 @@ Statuses verified against the code. Grouped by impact area: **Speed**,
 - **LLM-call failure handling** — the step loop catches timeout/connection
   errors, logs them, and fails the run fast (no more silent 3×180s retries).
 - **Plain-text run logs** (was 13.15, partial) — `logs/run_<hash>.log` captures
-  every printed line; structured JSONL replay is still open (see O1).
+  every printed line.
+- **Q1. Fetch fallback** — reader proxy (`r.jina.ai`) on extraction failure,
+  plus search-provider highlights as a last resort; SSRF guard and invisible
+  character stripping.
+- **Q3. Citations** — URLs are extracted, verified (HEAD/GET) and rendered as
+  a References section; a model-written Sources list is replaced.
+- **Q5. Markdown reports** — `--report` writes frontmatter + answer +
+  references + sources.
+- **O1. JSONL traffic log** — one event stream per run under `logs/`.
 - **S1. Digest old tool results** (13.24) — `agent.py` compresses older
   tool-result messages into one-line digests after `MESSAGE_DIGEST_AFTER` steps.
 - **S2. URL fetch cache + negative cache** (13.29) — TTL cache in
@@ -489,18 +534,9 @@ Statuses verified against the code. Grouped by impact area: **Speed**,
 
 #### Open — Quality
 
-- **Q1. Fetch fallback for JS-heavy/blocked pages** (port of 13.10) — *Where:*
-  `fetch_url` in `tools/base.py`. Run logs show ~half of auto-fetches fail.
-  On empty trafilatura extraction, fall back to a reader proxy
-  (`https://r.jina.ai/<url>`) before considering Playwright — no browser
-  dependency. **Highest quality impact on this list.**
 - **Q2b. Additional search backends** (port of 13.6) — *Where:*
   `run_web_search`. You.com and the Bing fallback cover the main cases; add
   `s.jina.ai` / `brave` when more coverage is needed.
-- **Q3. Citation verification** (port of 13.8) — post-answer HEAD-check of
-  cited URLs; flag dead/hallucinated sources in the report.
-- **Q5. Markdown report export** (was 13.9) — `reports/*.md` with frontmatter,
-  footnote citations, and a References section instead of flat `.txt`.
 
 #### Open — Context management
 
@@ -515,8 +551,7 @@ _(All items implemented.)_
 
 #### Open — Ops
 
-- **O1. JSONL traffic log** (rest of 13.15) — structured request/response
-  JSONL per run for offline replay/debug; plain-text logs already exist.
+- **O1. JSONL traffic log** (rest of 13.15) — implemented in `traffic.py`.
 - **O2. Gradio web UI** (was 13.12) — browser UI with streaming progress.
 - **O3. Human-in-the-loop checkpoints** (was 13.11) — approve/revise the
   planned searches before execution.
@@ -571,6 +606,10 @@ user query
 | `research_agent/tools/finalize.py` | `final_answer(answer)` — sets a sentinel the loop reads to terminate |
 | `research_agent/llm.py` | `build_system_prompt(catalog)`, `chat(messages, llm)` → `(text, calls, info)` |
 | `research_agent/agent.py` | `run(query)` — the step loop |
+| `research_agent/citations.py` | URL extraction, HEAD verification, References section |
+| `research_agent/report.py` | Markdown report rendering/writing |
+| `research_agent/security.py` | SSRF guard, invisible-text strip, untrusted markers |
+| `research_agent/traffic.py` | Per-run JSONL traffic log |
 
 Adding a tool = create `tools/<name>.py` with a `@tool`-decorated function.
 Submodules are auto-imported on package import; no other wiring.

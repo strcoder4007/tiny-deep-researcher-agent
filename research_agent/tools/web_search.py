@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .. import config
 from . import tool
-from .base import run_web_search
+from .base import dedupe_results, run_web_search
 
 # TTL in-memory cache: (query, max_results, since_days, time_limit) -> (timestamp, results).
 _CACHE: Dict[Tuple[str, int, int, Optional[str]], Tuple[float, List[Dict[str, str]]]] = {}
@@ -50,10 +50,16 @@ def _search_cached(query: str, max_results: int, since_days: int = 0, time_limit
         hit = _CACHE.get(key)
         if hit and time.time() - hit[0] < config.SEARCH_CACHE_TTL:
             return hit[1]
-    results = [
-        {"url": r["url"], "title": r["title"], "snippet": r["snippet"]}
-        for r in run_web_search(query, max_results=max_results, since_days=since_days, time_limit=time_limit)
-    ]
+    results = []
+    for r in run_web_search(
+        query, max_results=max_results, since_days=since_days, time_limit=time_limit
+    ):
+        item = {"url": r["url"], "title": r["title"], "snippet": r["snippet"]}
+        # Keep the provider extras: highlights are the fetch-failure fallback.
+        for key in ("highlights", "published_at"):
+            if r.get(key):
+                item[key] = r[key]
+        results.append(item)
     if cached_ok:
         _CACHE[key] = (time.time(), results)
     return results
@@ -98,4 +104,4 @@ def web_search_batch(queries: List[str], max_results: int = config.SEARCH_RESULT
                 q = futures[future]
                 results.append({"url": "", "title": "", "snippet": f"search failed for: {q}", "query": q})
 
-    return results
+    return dedupe_results(results)

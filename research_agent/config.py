@@ -65,6 +65,12 @@ SEARCH_RESULTS_PER_QUERY = int(os.getenv("SEARCH_RESULTS_PER_QUERY", "5"))
 YDC_API_KEY = os.getenv("YDC_API_KEY", "")
 YDC_SEARCH_URL = os.getenv("YDC_SEARCH_URL", "https://ydc-index.io/v1/search")
 SEARCH_PROVIDER = os.getenv("SEARCH_PROVIDER", "auto").lower()
+# Extracted passages from You.com are kept as a fallback body when the page
+# itself cannot be fetched.
+SEARCH_HIGHLIGHT_CHARS = int(os.getenv("SEARCH_HIGHLIGHT_CHARS", "1200"))
+# Cap on how many searches the model may open in its first turn. Simple
+# questions need 2-3; comparisons may use more. Extra calls are dropped.
+MAX_INITIAL_SEARCHES = max(1, int(os.getenv("MAX_INITIAL_SEARCHES", "4")))
 # DuckDuckGo throttles bursts of queries per IP and answers "No results
 # found." instead of an error; one retry after a short pause usually clears it
 # (HLD §13.17). Kept deliberately small: more requests make the throttle worse.
@@ -84,6 +90,18 @@ SEARCH_CACHE_TTL = int(os.getenv("SEARCH_CACHE_TTL", "1800"))
 # truncated further (MESSAGE_PAGE_CHARS) when appended to the message
 # history; this bounds what tools like `remember` can receive.
 MAX_PAGE_CHARS = int(os.getenv("MAX_PAGE_CHARS", "5000"))
+# Reader proxy tried when trafilatura extracts nothing (JS-heavy or blocked
+# pages). Set to "" to disable.
+FETCH_READER_PROXY = os.getenv("FETCH_READER_PROXY", "https://r.jina.ai/")
+# Reject localhost/private-network URLs before fetching (SSRF guard; the model
+# chooses URLs, and pages can try to make it fetch internal services).
+BLOCK_PRIVATE_URLS = os.getenv("BLOCK_PRIVATE_URLS", "1") == "1"
+
+# Citation checking: verify URLs cited by the final answer (HEAD, GET fallback)
+# and append a References section. Set CITATION_CHECK=0 to disable.
+CITATION_CHECK = os.getenv("CITATION_CHECK", "1") == "1"
+CITATION_CHECK_TIMEOUT = int(os.getenv("CITATION_CHECK_TIMEOUT", "8"))
+MAX_CITATION_URLS = int(os.getenv("MAX_CITATION_URLS", "25"))
 
 # URL fetch cache (TTL in seconds; 0 disables).  Caches both successes
 # and failures (negative cache) so repeated dead URLs don't waste time.
@@ -99,6 +117,16 @@ AUTO_FETCH_WAVE_THRESHOLD = float(os.getenv("AUTO_FETCH_WAVE_THRESHOLD", "2000")
 # instead of buffering it.  Suppressed for structured output
 # (JSON / code fence).  Set to 0 to disable.
 STREAM_FINAL = os.getenv("STREAM_FINAL", "1") == "1"
+
+# Structured JSONL traffic log (one file per run under TRAFFIC_LOG_DIR).
+# Includes the messages sent, parsed tool calls, truncated tool results and
+# timings, so a run can be replayed/debugged without re-running the model.
+TRAFFIC_LOG = os.getenv("TRAFFIC_LOG", "1") == "1"
+TRAFFIC_LOG_DIR = Path(os.getenv("TRAFFIC_LOG_DIR", "logs"))
+TRAFFIC_MAX_CHARS = int(os.getenv("TRAFFIC_MAX_CHARS", "4000"))
+
+# Markdown report export (CLI --report, or REPORT_DIR default path).
+REPORT_DIR = Path(os.getenv("REPORT_DIR", "reports"))
 
 # Long-term memory (Chroma vector store persisted under MEMORY_DIR).
 MEMORY_DIR = Path(os.getenv("MEMORY_DIR", "advanced_memory"))

@@ -6,6 +6,13 @@ from typing import Any, List, Optional, TextIO
 
 _USE_COLOR = os.getenv("NO_COLOR") is None and os.getenv("TERM", "") != "dumb"
 _log_file: Optional[TextIO] = None
+_quiet = False
+
+
+def set_quiet(value: bool) -> None:
+    """Suppress terminal output while still writing the plain-text run log."""
+    global _quiet
+    _quiet = value
 
 
 def set_log_file(path: str) -> None:
@@ -21,7 +28,8 @@ def close_log() -> None:
 
 
 def _print(msg: str) -> None:
-    print(msg)
+    if not _quiet:
+        print(msg)
     if _log_file is not None:
         _log_file.write(strip_ansi(msg) + "\n")
         _log_file.flush()

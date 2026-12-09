@@ -35,8 +35,10 @@ backend-agnostic; only the default model and `scripts/serve.sh` differ.
 | Vector DB | Chroma (persisted to `./advanced_memory/`) |
 | Text splitting | `RecursiveCharacterTextSplitter` (chunk=1000, overlap=100) |
 | Search | You.com Search API (when `YDC_API_KEY` is set), DuckDuckGo (`ddgs`), Bing HTML fallback |
-| HTML fetching | `trafilatura` (clean markdown output) |
+| HTML fetching | `trafilatura` (clean markdown output) + `r.jina.ai` reader fallback |
+| Citations | HEAD verification + generated References section |
 | Tracing | LangSmith (optional, via env vars) |
+| Tests | `pytest` (offline; `tests/`) |
 | Configuration | `.env` + `config.py` |
 
 ---
@@ -49,6 +51,8 @@ tiny-deep-researcher/
 ├── AGENTS.md               # This file
 ├── README.md               # User-facing readme
 ├── requirements.txt
+├── requirements-dev.txt    # pytest
+├── tests/                  # offline test suite
 ├── .env                    # Configuration (edit directly)
 │
 ├── research_agent/
@@ -58,12 +62,16 @@ tiny-deep-researcher/
 │   ├── agent.py            # run() — custom tool-calling loop
 │   ├── llm.py              # system prompt + tool-call parsing
 │   ├── memory.py           # Chroma add/query, ConversationMemory
+│   ├── citations.py        # URL verification + References
+│   ├── report.py           # markdown report export
+│   ├── security.py         # SSRF guard, invisible text, untrusted markers
+│   ├── traffic.py          # per-run JSONL traffic log
 │   ├── logutil.py          # colors, previews, per-step tool-call logging
 │   ├── memtrack.py         # per-step timing/memory footer
 │   ├── sources.py          # topic → source routing
 │   ├── retrieve.py         # page-level passage retrieval
 │   ├── data/topic_sources.json  # topic keywords + preferred domains
-│   ├── cli.py              # Interactive REPL
+│   ├── cli.py              # REPL + one-shot/--json/--report
 │   └── tools/
 │       ├── __init__.py     # @tool registry, auto-discovery, catalog, init_tools
 │       ├── base.py         # factories + helpers (was tools.py)
@@ -98,7 +106,12 @@ tiny-deep-researcher/
    fetched automatically in parallel (no extra model call) and appended as
    tool results — the fast research path is: batched searches → auto-fetch →
    final answer (~2 LLM calls).
-4. Returns `{query, answer, steps, errors, streamed}`.
+4. Citations are verified and a `## References` section is appended; the
+   result also carries `references`, `references_block`, token counts and
+   timing.
+5. Returns `{query, answer, steps, errors, streamed, references, tokens, …}`.
+
+Tests: `python -m pytest -q` (offline; see `tests/`).
 
 ### Tool-call format
 
@@ -187,8 +200,10 @@ All env-read constants live in `config.py`; edit `.env` directly. Key keys:
 `LLM_BACKEND`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_TIMEOUT`,
 `LLM_MAX_TOKENS`, `LLM_MAX_MODEL_LEN`, `EMBED_MODEL`,
 `SEARCH_RESULTS_PER_QUERY`, `SEARCH_PROVIDER`, `YDC_API_KEY`,
-`SEARCH_FALLBACK`, `SEARCH_FALLBACK_COOLDOWN`,
-`REQUEST_TIMEOUT`, `MAX_PAGE_CHARS`,
+`SEARCH_FALLBACK`, `SEARCH_FALLBACK_COOLDOWN`, `MAX_INITIAL_SEARCHES`,
+`SEARCH_HIGHLIGHT_CHARS`, `FETCH_READER_PROXY`, `BLOCK_PRIVATE_URLS`,
+`CITATION_CHECK`, `MAX_CITATION_URLS`, `TRAFFIC_LOG`, `TRAFFIC_MAX_CHARS`,
+`REPORT_DIR`, `REQUEST_TIMEOUT`, `MAX_PAGE_CHARS`,
 `MAX_AGENT_STEPS`, `RESEARCH_ROUND_LIMIT`, `AUTO_FETCH_TOP_N`,
 `AUTO_FETCH_SKIP_DOMAINS`, `PREFERRED_DOMAINS`, `RETRIEVE_TOP_K`,
 `SANDBOX_ENABLED`, `SANDBOX_TIMEOUT`, `MEMORY_DIR`, `MEMORY_TOP_K`,
@@ -203,15 +218,13 @@ All env-read constants live in `config.py`; edit `.env` directly. Key keys:
 See HLD.md §13 for the detailed list. Highlights still relevant to the
 current loop:
 
-- **JSONL traffic log** — runs are not replayable/debuggable (§13.15).
-- **Retry-with-backoff** around DDG / LLM / Chroma calls (§13.17) — DDG search
-  now retries across backends with a short backoff; LLM/Chroma retries are
-  still absent.
-- **Token/time telemetry footer** at end of `run()` (§13.19–13.21).
-- **`s.jina.ai` / `brave` search fallback** — Bing covers the unreachable-DDG
-  case, but the reader-proxy/API backends are still absent (§13.6).
+- **Retry-with-backoff** around LLM / Chroma calls (§13.17) — search has
+  provider fallbacks; LLM/Chroma retries are still absent.
+- **`s.jina.ai` / `brave` search backends** — Bing and the `r.jina.ai` reader
+  fallback are implemented, but those API backends are still absent (§13.6).
 - **Playwright JS fallback** for pages trafilatura can't extract (§13.10).
-- **Gradio web UI** (§13.12) and **markdown report export** (§13.9).
+- **Gradio web UI** (§13.12).
+- **Tests** currently cover the pure helpers only; no end-to-end test server.
 
 Items tied to the removed LangGraph pipeline (coverage assessment, fact
 dedup, sub-agent `Send` fan-out, etc.) are design history in HLD.md §13.

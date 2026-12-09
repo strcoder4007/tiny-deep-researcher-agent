@@ -85,12 +85,36 @@ What each server runs:
 ```bash
 # Interactive REPL (type or pick a query); per-step tool calls are printed
 .venv/bin/python -m research_agent
+
+# One-shot query (prints the answer, then exits)
+.venv/bin/python -m research_agent "What changed in Python 3.15?"
+
+# Machine-readable result (no streaming, no terminal log noise)
+.venv/bin/python -m research_agent "What changed in Python 3.15?" --json
+
+# Save a markdown report (default: reports/<slug>-<timestamp>.md)
+.venv/bin/python -m research_agent "What changed in Python 3.15?" --report
+.venv/bin/python -m research_agent "..." --report out/report.md
 ```
+
+`--max-steps` overrides `MAX_AGENT_STEPS`; `--no-stream` buffers the final
+answer. Reports include YAML frontmatter, the answer, verified references and
+the sources consulted.
 
 Reasoning is always on. The server streams the model's thinking separately from
 the answer, and `llm.chat()` prints it in dim text under `[reasoning]` before
 the tool call or final answer. The trace never enters the message history.
 Because thinking and the answer share `LLM_MAX_TOKENS`, the default cap is 4096.
+
+## Tests
+
+```bash
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q
+```
+
+The suite is offline: parsers, search mapping/dedupe, citations, security,
+traffic log and report rendering. No model server is required.
 
 ## Architecture
 
@@ -146,6 +170,22 @@ user query
   `SANDBOX_ENABLED=1` adds a `run_python` tool that runs snippets with no
   network and writes confined to a temp dir. It refuses to run when no
   isolation wrapper (`sandbox-exec` on macOS, `unshare` on Linux) is available.
+- **Fetch fallback** — when `trafilatura` extracts nothing (JS-heavy or
+  blocked pages), the fetch is retried through a reader proxy (`r.jina.ai`),
+  and search-provider highlights are used as a last resort. `BLOCK_PRIVATE_URLS`
+  rejects localhost/private targets, and invisible control characters are
+  stripped from extracted text.
+- **Citations** (`research_agent/citations.py`) — URLs cited by the answer are
+  verified with HEAD (GET fallback) and rendered as a numbered References
+  section; a model-written Sources list is replaced by the checked one.
+- **Untrusted-content isolation** — every tool result is wrapped in
+  `<<<UNTRUSTED_TOOL_OUTPUT>>> … <<<END_UNTRUSTED_TOOL_OUTPUT>>>` and the
+  system prompt tells the model to treat it as data, never instructions.
+- **Traffic log** (`research_agent/traffic.py`) — one JSONL file per run under
+  `logs/traffic_*.jsonl` with messages sent, parsed calls, tool results,
+  fetches, per-call timings and the final answer, for replay/debugging.
+- **Reports** (`research_agent/report.py`) — `--report` writes a markdown file
+  with frontmatter, answer, references and sources consulted.
 
 ## Memory
 
@@ -182,8 +222,10 @@ so later sessions start from prior research. Texts shorter than
 | Embeddings | `sentence-transformers/all-MiniLM-L6-v2` in-process via `langchain_huggingface` (384d) |
 | Vector DB | Chroma (persisted to `./advanced_memory/`) |
 | Search | You.com Search API (when `YDC_API_KEY` is set), DuckDuckGo (`ddgs`), Bing HTML fallback |
-| Fetch | `trafilatura` (clean markdown, tables) + `pypdf` for PDFs |
-| Tracing | LangSmith (optional) |
+| Fetch | `trafilatura` (clean markdown, tables) + `pypdf` for PDFs; `r.jina.ai` reader fallback |
+| Citations | HEAD verification + generated References section |
+| Observability | per-run JSONL traffic log + optional LangSmith tracing |
+| Tests | `pytest` (`tests/`) |
 
 ## Configuration
 
@@ -218,9 +260,22 @@ YDC_API_KEY=                  # You.com key; makes You.com the primary search
 SEARCH_ATTEMPTS=2             # retries per DDG backend
 SEARCH_FALLBACK=1             # use Bing when DDG times out (1 = on)
 SEARCH_FALLBACK_COOLDOWN=600  # skip DDG for N seconds after a timeout
+MAX_INITIAL_SEARCHES=4        # sets of searches allowed in the first turn
+SEARCH_HIGHLIGHT_CHARS=1200   # You.com passages kept as a fetch fallback
 MAX_PAGE_CHARS=5000
 REQUEST_TIMEOUT=15
 FETCH_CACHE_TTL=3600          # URL fetch cache (successes and failures); 0 disables
+FETCH_READER_PROXY=https://r.jina.ai/  # retry extraction via reader proxy; "" disables
+BLOCK_PRIVATE_URLS=1          # reject localhost/private targets (SSRF guard)
+
+# Citations / reports / traffic log
+CITATION_CHECK=1              # verify cited URLs and append References
+CITATION_CHECK_TIMEOUT=8
+MAX_CITATION_URLS=25
+REPORT_DIR=reports
+TRAFFIC_LOG=1                 # one JSONL file per run under TRAFFIC_LOG_DIR
+TRAFFIC_LOG_DIR=logs
+TRAFFIC_MAX_CHARS=4000
 
 # Agent loop
 MAX_AGENT_STEPS=6             # max tool-call turns per run
@@ -289,7 +344,9 @@ tiny-deep-researcher/
 ├── AGENTS.md               # Agent guide / project reference
 ├── README.md               # This file
 ├── requirements.txt
+├── requirements-dev.txt    # pytest
 ├── .env                    # Configuration (edit directly)
+├── tests/                  # offline pytest suite
 │
 ├── research_agent/
 │   ├── __init__.py         # re-exports run()
@@ -298,6 +355,10 @@ tiny-deep-researcher/
 │   ├── agent.py            # run() — custom tool-calling loop
 │   ├── llm.py              # system prompt + tool-call parsing
 │   ├── memory.py           # Chroma add/query, ConversationMemory
+│   ├── citations.py        # URL extraction, verification, References
+│   ├── report.py           # markdown report export
+│   ├── security.py         # SSRF guard, invisible-text strip, untrusted markers
+│   ├── traffic.py          # per-run JSONL traffic log
 │   ├── logutil.py          # colors, previews, per-step tool-call logging
 │   ├── sources.py          # topic → source routing
 │   ├── retrieve.py         # page-level passage retrieval

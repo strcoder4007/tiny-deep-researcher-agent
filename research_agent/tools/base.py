@@ -6,6 +6,7 @@ import hashlib
 import html
 import json
 import math
+import re
 import threading
 import time
 import urllib.parse
@@ -48,7 +49,9 @@ from langchain_core.language_models.chat_models import BaseChatModel
 
 import trafilatura
 
-from .. import config
+from .. import config, traffic
+from ..citations import normalize_url
+from ..security import is_safe_public_url, strip_invisible
 
 
 _ddg_session: Optional[DDGS] = None
@@ -500,20 +503,53 @@ def _you_text(
             continue
         # `description` is a short abstract; highlights are the extracted
         # passages. The agent auto-fetches the page anyway, so keep the snippet
-        # short and use the first highlight only when there is no description.
+        # short and retain the highlights as a fetch-failure fallback.
+        highlights = (item.get("contents") or {}).get("highlights") or []
+        highlight_text = "\n\n".join(str(h) for h in highlights if h).strip()
         snippet = item.get("description") or ""
         if not snippet:
-            highlights = (item.get("contents") or {}).get("highlights") or []
-            snippet = highlights[0] if highlights else ""
+            snippet = highlight_text
         results.append(
             {
                 "url": url,
                 "title": str(item.get("title") or "").strip(),
-                "snippet": str(snippet).strip(),
+                "snippet": str(snippet).strip()[: config.SEARCH_HIGHLIGHT_CHARS],
+                "highlights": highlight_text[: config.SEARCH_HIGHLIGHT_CHARS],
                 "published_at": _normalize_date_str(item.get("page_age")),
             }
         )
     return results
+
+
+def dedupe_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop repeated pages (same normalized URL or same non-empty title)."""
+    seen_urls: set = set()
+    seen_titles: set = set()
+    unique: List[Dict[str, Any]] = []
+    for item in results:
+        url = str(item.get("url") or "")
+        key = normalize_url(url) if url.startswith(("http://", "https://")) else ""
+        if key:
+            if key in seen_urls:
+                continue
+            seen_urls.add(key)
+        title = str(item.get("title") or "").strip().lower()
+        if len(title) >= 10:
+            if title in seen_titles:
+                continue
+            seen_titles.add(title)
+        unique.append(item)
+    return unique
+
+
+def rank_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Stable-sort preferred domains first, preserving provider order otherwise."""
+    def rank(item: Dict[str, Any]) -> int:
+        url = str(item.get("url") or "")
+        domain = urllib.parse.urlparse(url).netloc.lower()
+        return 0 if any(pref in domain for pref in config.PREFERRED_DOMAINS) else 1
+
+    return sorted(results, key=rank)
 
 
 @traceable(run_type="tool", name="Web Search")
@@ -548,13 +584,19 @@ def run_web_search(
                     raise
             else:
                 if you_results or provider == "you":
-                    return you_results
+                    you_results = rank_results(dedupe_results(you_results))
+                    traffic.log(
+                        "search", provider="you", query=search_query,
+                        count=len(you_results),
+                    )
+                    return you_results[:max_results]
         elif provider == "you":
             raise RuntimeError("SEARCH_PROVIDER=you but YDC_API_KEY is not set")
 
     search = _get_ddg_session()
     results: List[Dict[str, Any]] = []
     ddg_error: Optional[Exception] = None
+    provider_used = "ddg"
     if config.SEARCH_FALLBACK and _ddg_is_down():
         # A previous DDG cycle already timed out; go straight to the fallback.
         pass
@@ -566,6 +608,7 @@ def run_web_search(
             if config.SEARCH_FALLBACK:
                 _mark_ddg_down()
     if not results and config.SEARCH_FALLBACK:
+        provider_used = "bing"
         try:
             results = _bing_text(search_query, max_results, effective_limit)
         except Exception:
@@ -595,7 +638,11 @@ def run_web_search(
                 ),
             }
         )
-    return cleaned
+    cleaned = rank_results(dedupe_results(cleaned))
+    traffic.log(
+        "search", provider=provider_used, query=search_query, count=len(cleaned)
+    )
+    return cleaned[:max_results]
 
 
 # Older imports and docs used this name; keep it working.
@@ -658,6 +705,9 @@ def _download(url: str, timeout: int) -> Tuple[bytes, str]:
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        if config.BLOCK_PRIVATE_URLS and not is_safe_public_url(final_url):
+            raise ValueError("redirected to a private or non-public address")
         raw = resp.read()
         enc = (resp.headers.get("Content-Encoding") or "").lower()
         content_type = resp.headers.get("Content-Type") or ""
@@ -679,6 +729,49 @@ def _extract_pdf_text(raw: bytes) -> str:
 
     reader = PdfReader(io.BytesIO(raw))
     return "\n\n".join((page.extract_text() or "") for page in reader.pages)
+
+
+def _extract_html(html: str, url: str) -> Tuple[Optional[str], str]:
+    """Extract title + markdown text, or (None, error message)."""
+    text = trafilatura.extract(
+        html,
+        output_format="markdown",
+        favor_precision=False,
+        include_comments=False,
+        # Specs, prices and benchmarks live in tables; without this they
+        # are silently dropped from the extracted text.
+        include_tables=True,
+    )
+    if not text:
+        return None, "extraction failed (page content could not be parsed)"
+    metadata = trafilatura.extract_metadata(html)
+    title = (metadata.title.strip() if metadata and metadata.title else None) or url
+    return title, strip_invisible(text)
+
+
+def _reader_fetch(url: str, timeout: int) -> Optional[Tuple[str, str]]:
+    """Fetch through a reader proxy (r.jina.ai) when extraction fails."""
+    base = (config.FETCH_READER_PROXY or "").strip()
+    if not base:
+        return None
+    if not base.endswith("/"):
+        base += "/"
+    try:
+        raw, _ = _download(f"{base}{url}", timeout)
+    except Exception:
+        return None
+    payload = raw.decode("utf-8", "replace")
+    match = re.search(r"(?m)^Title:\s*(.+)$", payload)
+    title = match.group(1).strip() if match else url
+    marker = "Markdown Content:"
+    index = payload.find(marker)
+    body = payload[index + len(marker) :] if index != -1 else payload
+    body = strip_invisible(body).strip()
+    if not body:
+        return None
+    if len(body) > config.MAX_PAGE_CHARS:
+        body = body[: config.MAX_PAGE_CHARS]
+    return title, body
 
 
 @traceable(run_type="retriever", name="Fetch URL")
@@ -706,6 +799,9 @@ def fetch_url(url: str, timeout: int = config.REQUEST_TIMEOUT) -> Optional[Tuple
 
 
 def _fetch_url_uncached(url: str, timeout: int) -> Optional[Tuple[str, str]]:
+    if config.BLOCK_PRIVATE_URLS and not is_safe_public_url(url):
+        return ("error", "blocked URL (private or non-public address)")
+
     # Reddit blocks scrapers; use the JSON endpoint instead.
     host = urllib.parse.urlparse(url).netloc.lower()
     if host.endswith("reddit.com"):
@@ -717,6 +813,7 @@ def _fetch_url_uncached(url: str, timeout: int) -> Optional[Tuple[str, str]]:
             text, title = _parse_reddit_json(raw, url)
             if not text:
                 return ("error", "extraction failed (reddit JSON could not be parsed)")
+            text = strip_invisible(text)
             if len(text) > config.MAX_PAGE_CHARS:
                 text = text[: config.MAX_PAGE_CHARS]
             return (title, text)
@@ -726,12 +823,15 @@ def _fetch_url_uncached(url: str, timeout: int) -> Optional[Tuple[str, str]]:
     try:
         raw, content_type = _download(url, timeout)
     except Exception as exc:
+        proxied = _reader_fetch(url, timeout)
+        if proxied:
+            return proxied
         return ("error", f"network error: {type(exc).__name__}: {exc}")
 
     is_pdf = "pdf" in content_type.lower() or url.lower().split("?")[0].endswith(".pdf")
     if is_pdf:
         try:
-            text = _extract_pdf_text(raw)
+            text = strip_invisible(_extract_pdf_text(raw))
         except Exception as exc:
             return ("error", f"pdf extraction failed: {type(exc).__name__}: {exc}")
         if not text.strip():
@@ -740,20 +840,16 @@ def _fetch_url_uncached(url: str, timeout: int) -> Optional[Tuple[str, str]]:
     else:
         html = raw.decode("utf-8", errors="replace")
         if not html.strip():
+            proxied = _reader_fetch(url, timeout)
+            if proxied:
+                return proxied
             return ("error", "no content downloaded (empty response or blocked by server)")
-        text = trafilatura.extract(
-            html,
-            output_format="markdown",
-            favor_precision=False,
-            include_comments=False,
-            # Specs, prices and benchmarks live in tables; without this they
-            # are silently dropped from the extracted text.
-            include_tables=True,
-        )
-        if not text:
-            return ("error", "extraction failed (page content could not be parsed)")
-        metadata = trafilatura.extract_metadata(html)
-        title = (metadata.title.strip() if metadata and metadata.title else None) or url
+        title, text = _extract_html(html, url)
+        if text is None or not text.strip():
+            proxied = _reader_fetch(url, timeout)
+            if proxied:
+                return proxied
+            return ("error", title or "extraction failed")
 
     if len(text) > config.MAX_PAGE_CHARS:
         text = text[: config.MAX_PAGE_CHARS]

@@ -18,7 +18,18 @@ from typing import Any, Dict, List, Optional
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langsmith import traceable
 
-from . import config, llm, logutil, memtrack, memory, retrieve, sources
+from . import (
+    citations,
+    config,
+    llm,
+    logutil,
+    memtrack,
+    memory,
+    retrieve,
+    security,
+    sources,
+    traffic,
+)
 from .memory import ConversationMemory
 from .tools import (
     TOOL_REGISTRY,
@@ -113,7 +124,15 @@ def _digest_message(msg: Any) -> str:
             tool_name = content[len("Tool result ("):end]
             # Get first line of the actual result
             body = content[end + 2 :].strip()
-            first_line = body.split("\n")[0][: config.MESSAGE_DIGEST_MAX_CHARS]
+            body = body.replace(security.UNTRUSTED_OPEN, "").replace(
+                security.UNTRUSTED_CLOSE, ""
+            )
+            lines = [
+                line.strip()
+                for line in body.splitlines()
+                if line.strip() and not line.strip().startswith("source: ")
+            ]
+            first_line = (lines[0] if lines else "")[: config.MESSAGE_DIGEST_MAX_CHARS]
             return f"Tool result ({tool_name}): {first_line}"
     return content[: config.MESSAGE_DIGEST_MAX_CHARS]
 
@@ -304,6 +323,78 @@ def _slim_outputs(outputs: Dict[str, Any]) -> Dict[str, Any]:
     return {**outputs, "output": slim}
 
 
+def _cap_initial_searches(
+    calls: List[Dict[str, Any]], limit: int
+) -> List[Dict[str, Any]]:
+    """Drop duplicate/extra search calls from the first turn.
+
+    Simple questions need 2-3 searches; without a cap a weak model keeps
+    emitting 6-8 near-duplicates. Non-search calls are always kept.
+    """
+    kept: List[Dict[str, Any]] = []
+    used = 0
+    seen: set = set()
+
+    def take(query: Any) -> bool:
+        nonlocal used
+        key = str(query or "").strip().lower()
+        if not key or key in seen or used >= limit:
+            return False
+        seen.add(key)
+        used += 1
+        return True
+
+    for call in calls:
+        tool = call.get("tool")
+        args = call.get("args") or {}
+        if tool == "web_search":
+            if take(args.get("query")):
+                kept.append(call)
+        elif tool == "web_search_batch":
+            queries = [q for q in (args.get("queries") or []) if take(q)]
+            if queries:
+                kept.append({"tool": tool, "args": {**args, "queries": queries}})
+        else:
+            kept.append(call)
+    return kept
+
+
+def _with_highlight_fallback(
+    url: str, result: Any, highlights: Dict[str, str]
+) -> Any:
+    """Replace an empty/error fetch with the search provider's passages."""
+    if (
+        isinstance(result, dict)
+        and "error" in result
+        and highlights.get(url)
+    ):
+        return {
+            "url": url,
+            "title": "search highlights",
+            "text": highlights[url],
+            "source": "search-highlights",
+        }
+    return result
+
+
+def _count_search_queries(calls: List[Dict[str, Any]]) -> int:
+    total = 0
+    for call in calls:
+        args = call.get("args") or {}
+        if call.get("tool") == "web_search":
+            total += 1
+        elif call.get("tool") == "web_search_batch":
+            total += len(args.get("queries") or [])
+    return total
+
+
+def _messages_for_traffic(messages: List[Any]) -> List[Dict[str, str]]:
+    return [
+        {"role": type(msg).__name__, "content": str(getattr(msg, "content", msg))}
+        for msg in messages
+    ]
+
+
 @traceable(run_type="chain", name="agent.run", process_outputs=_slim_outputs)
 def run(
     query: str,
@@ -311,6 +402,7 @@ def run(
     max_steps: int = config.MAX_AGENT_STEPS,
     verbose: bool = True,
     history: Optional[ConversationMemory] = None,
+    stream_final: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Run the agent loop on ``query`` and return a result dict.
 
@@ -319,12 +411,22 @@ def run(
     """
     tools = tools or build_tools()
     init_tools(tools)
+    stream_final = config.STREAM_FINAL if stream_final is None else stream_final
 
     log_dir = Path("logs")
     log_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha1(query.encode("utf-8")).hexdigest()[:10]
     log_path = log_dir / f"run_{digest}.log"
     logutil.set_log_file(str(log_path))
+    traffic.start(digest)
+    traffic.log(
+        "run_start",
+        query=query,
+        model=config.LLM_MODEL,
+        backend=config.LLM_BACKEND,
+        stream_final=stream_final,
+        history=history is not None,
+    )
 
     logutil._print(logutil.header(f"Query: {query}"))
 
@@ -369,6 +471,7 @@ def run(
         # values from the previous step would count one failed wave twice.
         auto_urls: List[str] = []
         auto_results: List[tuple[str, Any]] = []
+        auto_highlights: Dict[str, str] = {}
         # Relaxed ending: once enough successful research rounds have been
         # logged, don't let the model open yet another research round — it
         # ends the loop by writing the answer, instead of grinding through
@@ -376,12 +479,20 @@ def run(
         # answer" (the model rarely calls final_answer on its own).
         if research_rounds >= config.RESEARCH_ROUND_LIMIT:
             messages.append(HumanMessage(content=config.AGENT_FINALIZE))
+            traffic.log(
+                "llm_request", step=step, mode="finalize", stream=stream_final,
+                messages=_messages_for_traffic(messages),
+            )
             try:
-                text, calls, info = llm.chat(messages, tools.llm, stream_final=config.STREAM_FINAL)
+                text, calls, info = llm.chat(messages, tools.llm, stream_final=stream_final)
             except Exception as exc:
                 errors.append(f"step {step}: llm call failed: {type(exc).__name__}: {exc}")
                 logutil._print(logutil.error(f"llm call failed: {exc}"))
                 break
+            traffic.log(
+                "llm_response", step=step, mode="finalize", text=text,
+                calls=calls, info=info,
+            )
             llm_time = info["elapsed"]
             total_time += llm_time
             total_tokens += info["tokens"]
@@ -402,14 +513,22 @@ def run(
         llm_time = 0.0
         tool_time = 0.0
         fetch_time = 0.0
+        traffic.log(
+            "llm_request", step=step, mode="tool", stream=stream_final,
+            messages=_messages_for_traffic(messages),
+        )
         try:
-            text, calls, info = llm.chat(messages, tools.llm, stream_final=config.STREAM_FINAL)
+            text, calls, info = llm.chat(messages, tools.llm, stream_final=stream_final)
         except Exception as exc:
             # Timeout / connection failure: fail the run fast instead of
             # hanging (the openai client's internal retries already ran).
             errors.append(f"step {step}: llm call failed: {type(exc).__name__}: {exc}")
             logutil._print(logutil.error(f"llm call failed: {exc}"))
             break
+        traffic.log(
+            "llm_response", step=step, mode="tool", text=text,
+            calls=calls, info=info,
+        )
         llm_time = info["elapsed"]
         total_time += llm_time
         total_tokens += info["tokens"]
@@ -418,12 +537,20 @@ def run(
         # Nudge retry once on empty/degenerate output (HLD §13.16 pattern).
         if not text.strip() and not calls:
             messages.append(HumanMessage(content=config.AGENT_NUDGE))
+            traffic.log(
+                "llm_request", step=step, mode="nudge", stream=stream_final,
+                messages=_messages_for_traffic(messages),
+            )
             try:
-                text, nudge_calls, nudge_info = llm.chat(messages, tools.llm, stream_final=config.STREAM_FINAL)
+                text, nudge_calls, nudge_info = llm.chat(messages, tools.llm, stream_final=stream_final)
             except Exception as exc:
                 errors.append(f"step {step}: llm call failed: {type(exc).__name__}: {exc}")
                 logutil._print(logutil.error(f"llm call failed: {exc}"))
                 break
+            traffic.log(
+                "llm_response", step=step, mode="nudge", text=text,
+                calls=nudge_calls, info=nudge_info,
+            )
             nudge_llm_time = nudge_info["elapsed"]
             llm_time += nudge_llm_time
             total_time += nudge_llm_time
@@ -434,6 +561,15 @@ def run(
                 break
             calls = nudge_calls
             info = nudge_info
+
+        if step == 1 and calls:
+            before = _count_search_queries(calls)
+            calls = _cap_initial_searches(calls, config.MAX_INITIAL_SEARCHES)
+            trimmed = before - _count_search_queries(calls)
+            if trimmed and verbose:
+                logutil._print(
+                    logutil.dim(f"  trimmed {trimmed} extra/duplicate search(es)")
+                )
 
         if not calls:
             # No tool call: treat the text as the final answer. If the model
@@ -470,8 +606,12 @@ def run(
             executed = [future.result() for future in futures]
         tool_time += time.perf_counter() - tool_batch_started
 
-        for (name, result, call_errors, elapsed) in executed:
+        for call, (name, result, call_errors, elapsed) in zip(calls, executed):
             errors.extend(call_errors)
+            traffic.log(
+                "tool_result", step=step, tool=name, args=call.get("args"),
+                result=result, elapsed=round(elapsed, 3), errors=call_errors,
+            )
             if verbose:
                 _log_tool(step, name, result, elapsed)
 
@@ -544,6 +684,9 @@ def run(
                     and url not in auto_urls
                 ):
                     auto_urls.append(url)
+                    auto_highlights.setdefault(
+                        url, str(item.get("highlights") or "")
+                    )
         # Fetch order: sources that fit the topic, then the generic preferred
         # list, then everything else.
         def _rank(url: str) -> int:
@@ -584,11 +727,18 @@ def run(
                             res = {"error": f"fetch timed out after {config.REQUEST_TIMEOUT + 10}s"}
                         except Exception as exc:
                             res = {"error": f"{type(exc).__name__}: {exc}"}
+                        # If the page could not be fetched/extracted, use the
+                        # search provider's extracted passages instead.
+                        res = _with_highlight_fallback(url, res, auto_highlights)
                         auto_results.append((url, res))
                         # Track domains whose fetches consistently fail
                         # so we skip them in future waves.
                         if isinstance(res, dict) and "error" in res:
                             failed_domains.add(urlparse(url).netloc.lower())
+                        traffic.log(
+                            "fetch", step=step, url=url, result=res,
+                            elapsed=round(time.perf_counter() - started_f, 3),
+                        )
                         if verbose:
                             _log_tool(step, "fetch_page(auto)", res, time.perf_counter() - started_f)
                 finally:
@@ -622,8 +772,13 @@ def run(
                     wave_start = time.perf_counter()
                     try:
                         res = fetch_fn["fn"](url)
+                        res = _with_highlight_fallback(url, res, auto_highlights)
                         fetch_time += time.perf_counter() - wave_start
                         auto_results.append((url, res))
+                        traffic.log(
+                            "fetch", step=step, url=url, result=res,
+                            elapsed=round(time.perf_counter() - wave_start, 3),
+                        )
                         if isinstance(res, dict) and "error" in res:
                             failed_domains.add(urlparse(url).netloc.lower())
                         if verbose:
@@ -654,7 +809,10 @@ def run(
 
             messages.append(
                 HumanMessage(
-                    content=f"Tool result ({name}):\n{_for_message(result)}",
+                    content=(
+                        f"Tool result ({name}):\n"
+                        f"{security.wrap_untrusted(_for_message(result), name)}"
+                    ),
                     additional_kwargs={"step": step},
                 )
             )
@@ -688,7 +846,10 @@ def run(
                     label = f"fetch_page, auto-fetched for {url}"
                 messages.append(
                     HumanMessage(
-                        content=f"Tool result ({label}):\n{body}",
+                        content=(
+                            f"Tool result ({label}):\n"
+                            f"{security.wrap_untrusted(body, url)}"
+                        ),
                         additional_kwargs={"step": step},
                     )
                 )
@@ -709,6 +870,16 @@ def run(
         # Fall back to the last model text if the loop never finalized.
         answer = str(steps[-1].get("answer") or steps[-1].get("result") or "")
 
+    references: List[Dict[str, Any]] = []
+    references_block = ""
+    if answer and config.CITATION_CHECK and not answer.lstrip().startswith("{"):
+        try:
+            answer, references, references_block = citations.finalize_answer(
+                answer, steps
+            )
+        except Exception as exc:  # noqa: BLE001 - citations must not fail a run
+            errors.append(f"citation check failed: {type(exc).__name__}: {exc}")
+
     context_used = total_prompt_tokens
     logutil._print(logutil.run_summary(
             total_steps=len(steps),
@@ -724,6 +895,15 @@ def run(
     )
     logutil.log_only(logutil.agent(f"Answer: {answer}"))
     logutil.log_only(logutil.separator())
+    traffic.log(
+        "run_end",
+        answer=answer,
+        errors=errors,
+        references=references,
+        tokens=total_tokens,
+        prompt_tokens=total_prompt_tokens,
+    )
+    traffic.close()
     logutil.close_log()
 
     if history is not None:
@@ -745,7 +925,19 @@ def run(
         except Exception:
             pass
 
-    return {"query": query, "answer": answer, "steps": steps, "errors": errors, "streamed": answer_streamed}
+    return {
+        "query": query,
+        "answer": answer,
+        "steps": steps,
+        "errors": errors,
+        "streamed": answer_streamed,
+        "references": references,
+        "references_block": references_block,
+        "tokens": total_tokens,
+        "prompt_tokens": total_prompt_tokens,
+        "model": config.LLM_MODEL,
+        "elapsed": round(total_time + total_tool_time + total_fetch_time, 2),
+    }
 
 
 __all__ = ["run", "TOOL_REGISTRY"]

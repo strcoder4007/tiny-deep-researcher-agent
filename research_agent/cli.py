@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import argparse
+import json
 import sys
+from typing import Optional
 
 try:
     from dotenv import load_dotenv
@@ -9,10 +12,16 @@ try:
 except Exception:
     pass
 
-from . import logutil
+from langsmith import uuid7
+
+try:
+    from langsmith import wait_for_all_tracers
+except Exception:  # pragma: no cover - older langsmith
+    wait_for_all_tracers = None
+
+from . import config, logutil, report
 from .agent import run
 from .memory import ConversationMemory
-from langsmith import uuid7
 
 
 EXAMPLE_QUERIES = [
@@ -36,7 +45,127 @@ def _choose_query() -> str:
     return choice
 
 
-def main() -> int:
+def _run_once(
+    query: str,
+    args: argparse.Namespace,
+    history: Optional[ConversationMemory] = None,
+):
+    quiet = bool(args.json)
+    if quiet:
+        logutil.set_quiet(True)
+    try:
+        result = run(
+            query=query,
+            max_steps=args.max_steps,
+            verbose=not quiet,
+            history=history,
+            stream_final=False if (args.no_stream or args.json) else None,
+        )
+    finally:
+        if quiet:
+            logutil.set_quiet(False)
+
+    report_path = None
+    if args.report is not None:
+        report_path = report.write_report(result, args.report or None)
+    return result, report_path
+
+
+def _print_result(
+    result: dict, as_json: bool, report_path=None
+) -> None:
+    if as_json:
+        payload = {
+            "query": result.get("query"),
+            "answer": result.get("answer"),
+            "errors": result.get("errors") or [],
+            "streamed": bool(result.get("streamed")),
+            "references": result.get("references") or [],
+            "model": result.get("model"),
+            "elapsed": result.get("elapsed"),
+            "tokens": result.get("tokens"),
+            "report": str(report_path) if report_path else None,
+            "steps": [
+                {"step": s.get("step"), "tool": s.get("tool"), "args": s.get("args")}
+                for s in (result.get("steps") or [])
+            ],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if not result.get("streamed"):
+        print()
+        print(logutil.agent(""))
+        print(logutil.cyan(result.get("answer", "")))
+    elif result.get("references_block"):
+        # The answer was streamed live; only the appended references remain.
+        print()
+        print(logutil.cyan(result["references_block"]))
+
+    errors = result.get("errors") or []
+    if errors:
+        print()
+        print(logutil.error(f"Errors ({len(errors)}):"))
+        for err in errors:
+            print(f"  {logutil.error(err)}")
+    if report_path:
+        print(logutil.dim(f"  report: {report_path}"))
+    print(logutil.separator())
+
+
+def _finish() -> None:
+    if wait_for_all_tracers is not None:
+        try:
+            wait_for_all_tracers()
+        except Exception:
+            pass
+
+
+def main(argv: Optional[list] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="research_agent",
+        description="Local tool-calling research agent.",
+    )
+    parser.add_argument(
+        "query",
+        nargs="*",
+        help="Query to run once (omit for the interactive REPL).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the result as JSON (non-interactive; disables streaming).",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=config.MAX_AGENT_STEPS,
+        help=f"Maximum tool-call turns (default {config.MAX_AGENT_STEPS}).",
+    )
+    parser.add_argument(
+        "--no-stream",
+        action="store_true",
+        help="Buffer the final answer instead of streaming it.",
+    )
+    parser.add_argument(
+        "--report",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Write a markdown report (default: reports/<slug>-<time>.md).",
+    )
+    args = parser.parse_args(argv)
+    if args.json and not args.query:
+        parser.error("--json requires a query")
+
+    if args.query:
+        query = " ".join(args.query).strip()
+        result, report_path = _run_once(query, args)
+        _print_result(result, args.json, report_path)
+        _finish()
+        return 0
+
     history = ConversationMemory()
     # One thread per REPL session, so LangSmith groups every turn of this
     # conversation together. Harmless when tracing is off.
@@ -53,29 +182,15 @@ def main() -> int:
                 query = input(logutil.user("> ")).strip()
         except (KeyboardInterrupt, EOFError):
             print("\nGoodbye.")
+            _finish()
             return 0
         if not query or query.lower() in ("quit", "exit", "q"):
             print(logutil.dim("Goodbye."))
+            _finish()
             return 0
         turn += 1
-        result = run(
-            query=query,
-            verbose=True,
-            history=history,
-            langsmith_extra={"metadata": {"thread_id": thread_id}},
-        )
-        report = result.get("answer", "")
-        if not result.get("streamed"):
-            # Streamed answers were already printed live during the run.
-            print()
-            print(logutil.agent(""))
-            print(logutil.cyan(report))
-        if result.get("errors"):
-            print()
-            print(logutil.error(f"Errors ({len(result['errors'])}):"))
-            for err in result["errors"]:
-                print(f"  {logutil.error(err)}")
-        print(logutil.separator())
+        result, report_path = _run_once(query, args, history)
+        _print_result(result, False, report_path)
 
 
 if __name__ == "__main__":
