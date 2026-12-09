@@ -22,7 +22,7 @@ try:  # langchain 0.3+
     from langchain_text_splitters import RecursiveCharacterTextSplitter
 except ImportError:  # fallback for older langchain versions
     from langchain.text_splitter import RecursiveCharacterTextSplitter
-try:  # OpenAI-compatible chat endpoint (mlx_lm.server, llama.cpp, vLLM, etc.)
+try:  # OpenAI-compatible chat endpoint (mlx_lm.server, llama.cpp, etc.)
     from langchain_openai import ChatOpenAI
 except ImportError:  # fallback to community if older
     from langchain_community.chat_models import ChatOpenAI  # type: ignore
@@ -71,7 +71,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
     """ChatOpenAI that preserves the server's reasoning trace.
 
     langchain_openai deliberately drops non-standard response fields such as
-    ``reasoning_content`` (see its module docstring), yet llama.cpp/vLLM emit a
+    ``reasoning_content`` (see its module docstring), yet llama.cpp emits a
     reasoning model's thinking exactly there.  Stashing the deltas in
     ``additional_kwargs`` lets ``llm.chat()`` display the trace and tell "the
     whole completion budget went to thinking" apart from a genuinely empty

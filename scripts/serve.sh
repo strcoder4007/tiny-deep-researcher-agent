@@ -22,12 +22,12 @@ PY
   PORT="${LLM_PORT:-${PORT}}"
 fi
 
-# Same rule as research_agent/config.py: MLX on Apple Silicon, vLLM elsewhere.
+# Same rule as research_agent/config.py: MLX on Apple Silicon, llama.cpp elsewhere.
 if [ -z "${LLM_BACKEND:-}" ]; then
   if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
     LLM_BACKEND=mlx
   else
-    LLM_BACKEND=vllm
+    LLM_BACKEND=llamacpp
   fi
 fi
 
@@ -40,22 +40,8 @@ case "${LLM_BACKEND}" in
       --model "${MODEL}" \
       --port "${PORT}"
     ;;
-  vllm)
-    MODEL="${LLM_MODEL:-Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash}"
-    QUANTIZATION="${LLM_QUANTIZATION:-bitsandbytes}"
-    MAX_LEN="${LLM_MAX_MODEL_LEN:-32768}"
-    VLLM_BIN="vllm"
-    [ -x .venv-vllm/bin/vllm ] && VLLM_BIN=".venv-vllm/bin/vllm"
-    echo "Starting vLLM for ${MODEL} on port ${PORT}..."
-    echo "(first run downloads ~19 GB of BF16 weights; the 4-bit load keeps them under 16 GB VRAM)"
-    exec "${VLLM_BIN}" serve "${MODEL}" \
-      --host 127.0.0.1 \
-      --port "${PORT}" \
-      --quantization "${QUANTIZATION}" \
-      --max-model-len "${MAX_LEN}"
-    ;;
   llamacpp)
-    # llama.cpp serves GGUF files directly; vLLM 0.35 has no GGUF loader.
+    # llama.cpp serves GGUF files directly.
     MODEL="${LLM_MODEL:-$HOME/.local/models/Qwen3.5-9B-Q4_K_M.gguf}"
     CTX="${LLM_MAX_MODEL_LEN:-32768}"
     NGL="${LLAMACPP_GPU_LAYERS:-99}"
@@ -106,7 +92,7 @@ case "${LLM_BACKEND}" in
       --reasoning on
     ;;
   *)
-    echo "Unknown LLM_BACKEND '${LLM_BACKEND}' (use mlx, vllm or llamacpp)" >&2
+    echo "Unknown LLM_BACKEND '${LLM_BACKEND}' (use mlx or llamacpp)" >&2
     exit 1
     ;;
 esac

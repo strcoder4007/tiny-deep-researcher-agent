@@ -20,8 +20,8 @@
     },
     {
       "name": "AI models and ML tooling",
-      "keywords": ["llm", "language model", "transformer", "fine-tune", "finetune", "quantization", "inference", "vllm", "mlx", "embedding", "rag", "agent", "gguf", "lora", "context window", "tokens"],
-      "domains": ["huggingface.co", "arxiv.org", "docs.vllm.ai", "pytorch.org", "openreview.net", "github.com"],
+      "keywords": ["llm", "language model", "transformer", "fine-tune", "finetune", "quantization", "inference", "mlx", "embedding", "rag", "agent", "gguf", "lora", "context window", "tokens"],
+      "domains": ["huggingface.co", "arxiv.org", "pytorch.org", "openreview.net", "github.com"],
       "hint": "Prefer model cards, official docs and papers, and name the exact model version and quantization."
     },
     {

@@ -10,8 +10,8 @@ calling tools — web search, page fetch, long-term memory — one JSON tool cal
 per turn, until it produces a final answer.
 
 The LLM runs locally behind an **OpenAI-compatible server**: `mlx_lm.server`
-on Apple Silicon, **vLLM** on Linux + NVIDIA, or **llama.cpp** (`llama-server`)
-for a GGUF file. Reasoning is always on: the thinking trace stays separate from
+on Apple Silicon, or **llama.cpp** (`llama-server`) for a GGUF file everywhere
+else. Reasoning is always on: the thinking trace stays separate from
 the answer/tool call and is printed in dim text each step. Embeddings run
 **in-process** via HuggingFace sentence-transformers. No cloud APIs, no Ollama.
 
@@ -23,14 +23,7 @@ the answer/tool call and is printed in dim text each step. Embeddings run
 - **Python 3.10+**
 - **`mlx-lm >= 0.31`** (older releases don't support the `qwen3_5` architecture)
 
-**Linux + NVIDIA GPU (vLLM)**
-
-- **Linux** (native Windows is not supported; WSL2 works), **Python 3.11–3.14** for the server
-- **NVIDIA GPU with compute capability ≥ 7.5** (T4, RTX 20xx and newer), 16 GB VRAM for the default 4-bit load
-- **NVIDIA driver ≥ 580** for current vLLM (CUDA 13 wheels); ≥ 570 if you pin vLLM 0.32.0, the last CUDA 12.9 build. No host CUDA toolkit needed — the wheel ships its own runtime
-- vLLM installs into its **own** env (`.venv-vllm`): it pins an exact torch build and would fight sentence-transformers in the agent env
-
-**Linux + NVIDIA GPU (llama.cpp / GGUF)**
+**Linux / other platforms (llama.cpp / GGUF)**
 
 - **Linux or macOS**, any GPU (or CPU) — llama.cpp runs wherever it compiles
 - A **`llama-server` binary**: either on `PATH`, or an extracted release under
@@ -38,16 +31,16 @@ the answer/tool call and is printed in dim text each step. Embeddings run
 - A **GGUF model** at `LLM_MODEL` (default
   `~/.local/models/Qwen3.5-9B-Q4_K_M.gguf`), or an HF repo id that
   `llama-server -hf` can pull
-- Use this backend when vLLM cannot load the model (e.g. a GGUF-only
-  conversion) or when you want the simplest single-binary server
+- On NVIDIA, use the CUDA build and leave `LLAMACPP_GPU_LAYERS=99` (all layers
+  on the GPU)
 
 ## Quick Start
 
 ```bash
-# 1. Install everything (agent deps + the right LLM server for this machine)
+# 1. Install the agent deps (llama.cpp is a separate binary; see above)
 bash scripts/setup.sh
 
-# 2. Start the LLM server (first run downloads the model)
+# 2. Start the LLM server (the GGUF must already be on disk)
 bash scripts/serve.sh
 
 # 3. In another terminal, run the agent
@@ -55,15 +48,14 @@ bash scripts/serve.sh
 ```
 
 `setup.sh` and `serve.sh` pick the backend the same way `config.py` does:
-`mlx` on macOS arm64, `vllm` everywhere else. Override with
-`LLM_BACKEND=mlx|vllm|llamacpp`.
+`mlx` on macOS arm64, `llamacpp` everywhere else. Override with
+`LLM_BACKEND=mlx|llamacpp`.
 
 What each server runs:
 
 | Backend | Model | Notes |
 |---|---|---|
 | `mlx` | `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` | ~5 GB, MLX-only format |
-| `vllm` | `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` | ~19 GB of BF16 weights, loaded 4-bit (`--quantization bitsandbytes`) to fit 16 GB, `--max-model-len 32768` |
 | `llamacpp` | `Qwen3.5-9B-Q4_K_M.gguf` (path in `LLM_MODEL`) | single binary, `-c 32768`, GPU offload via `-ngl`, **always** `--reasoning on` |
 
 > **Note:** the server binds the port immediately and loads the weights lazily
@@ -111,7 +103,7 @@ user query
                     │
                     ▼
    external world: DuckDuckGo · trafilatura · Chroma
-   LLM: mlx_lm.server / vLLM / llama.cpp (OpenAI-compatible /v1, localhost:8080)
+   LLM: mlx_lm.server / llama.cpp (OpenAI-compatible /v1, localhost:8080)
 ```
 
 - **Tool registry** (`research_agent/tools/`) — decorating a function with
@@ -143,8 +135,8 @@ user query
 |---|---|
 | Agent loop | Custom tool-calling loop (`agent.py`), no framework |
 | Tool registry | `@tool` decorator + auto-discovery (`research_agent/tools/`) |
-| LLM | `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX), `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` (vLLM, 4-bit load), or a `.gguf` (llama.cpp) |
-| LLM server | `mlx_lm.server` on Apple Silicon, `vllm serve` on Linux + NVIDIA, `llama-server` for GGUF — all OpenAI-compatible |
+| LLM | `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX) or a `.gguf` (llama.cpp) |
+| LLM server | `mlx_lm.server` on Apple Silicon or `llama-server` for GGUF — both OpenAI-compatible |
 | LLM client | `ReasoningChatOpenAI` (a `ChatOpenAI` subclass that keeps `reasoning_content`) pointed at the local server |
 | Embeddings | `sentence-transformers/all-MiniLM-L6-v2` in-process via `langchain_huggingface` (384d) |
 | Vector DB | Chroma (persisted to `./advanced_memory/`) |
@@ -159,8 +151,7 @@ Edit `.env` directly. Key settings:
 ```bash
 # LLM (OpenAI-compatible server)
 # Leave LLM_MODEL unset to auto-pick per backend; pin it to override.
-# LLM_MODEL=Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash
-LLM_BACKEND=mlx               # mlx | vllm | llamacpp; auto-detected when unset
+LLM_BACKEND=mlx               # mlx | llamacpp; auto-detected when unset
 LLM_MODEL=...                 # defaults per backend; for llamacpp it is the .gguf path
 LLM_BASE_URL=http://localhost:8080/v1
 LLM_API_KEY=not-needed
@@ -168,12 +159,12 @@ LLM_TIMEOUT=180               # seconds; LLM request timeout
 LLM_MAX_TOKENS=4096           # completion cap; reasoning + answer share it
 LLM_TEMPERATURE=0.25
 
-# vLLM only (read by scripts/serve.sh)
-LLM_QUANTIZATION=bitsandbytes # 4-bit load; use awq/fp8 with a matching checkpoint
-
-# Served context window; also drives LLM_NUM_CTX. vLLM passes --max-model-len,
-# llama.cpp passes -c.
+# Served context window; also drives LLM_NUM_CTX. Passed to llama-server as -c.
 LLM_MAX_MODEL_LEN=32768
+
+# llama.cpp only (read by scripts/serve.sh)
+LLAMACPP_HOME=~/.local/llama.cpp  # where llama-*/ releases are extracted
+LLAMACPP_GPU_LAYERS=99            # -ngl: layers offloaded to the GPU
 
 # Embeddings (in-process)
 EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
@@ -232,9 +223,9 @@ LANGCHAIN_PROJECT=tiny-deep-researcher
 > The model's native context is 262K (256K). Even the full window fits
 > comfortably on a 16 GB Mac, so there's no need to cap context.
 
-> **NVIDIA, 16 GB card:** the BF16 weights are ~19 GB, so vLLM loads them 4-bit
-> (~6–7 GB) and serves a 32K window. Raise `LLM_MAX_MODEL_LEN` only if the card
-> has room for the KV cache; drop the 4-bit load if you have ≥ 24 GB.
+> **NVIDIA, 16 GB card:** the Q4_K_M GGUF is ~5.3 GB, so `-ngl 99` fits all
+> layers in VRAM and still leaves room for a 32K KV cache. Raise
+> `LLM_MAX_MODEL_LEN` only if the card has room for a larger cache.
 
 > **Performance:** this 4-bit 9B is much lighter and faster than the old 27B
 > 2-bit, but multi-page research runs still take a while — that's the model,

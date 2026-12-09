@@ -92,16 +92,16 @@ Unlike the original sub-agent design, there are **no** `Annotated[..., operator.
 
 ## 4. Component Design
 
-### 4.1 LLM: OpenAI-compatible server (mlx_lm.server / vLLM / llama.cpp)
+### 4.1 LLM: OpenAI-compatible server (mlx_lm.server / llama.cpp)
 
 | Property | Value |
 |---|---|
 | Client | `ReasoningChatOpenAI`, a `langchain_openai.ChatOpenAI` subclass that keeps the non-standard `reasoning_content` deltas |
-| Server | `mlx_lm.server` on Apple Silicon, `vllm serve` on Linux + NVIDIA, `llama-server` for GGUF (all OpenAI-compatible) |
-| Model | `.env`: `LLM_MODEL`, default per backend — `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX), `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` (vLLM, 4-bit load), or the local `Qwen3.5-9B-Q4_K_M.gguf` (llama.cpp) |
-| Backend | `.env`: `LLM_BACKEND` (`mlx` \| `vllm` \| `llamacpp`), auto-detected from the platform |
+| Server | `mlx_lm.server` on Apple Silicon, `llama-server` for GGUF elsewhere (both OpenAI-compatible) |
+| Model | `.env`: `LLM_MODEL`, default per backend — `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX) or the local `Qwen3.5-9B-Q4_K_M.gguf` (llama.cpp) |
+| Backend | `.env`: `LLM_BACKEND` (`mlx` \| `llamacpp`), auto-detected from the platform |
 | Base URL | `.env`: `LLM_BASE_URL` (default `http://localhost:8080/v1`) |
-| Context window | MLX: native 262K from the model `config.json`. vLLM: `LLM_MAX_MODEL_LEN` (default 32768). llama.cpp: `-c LLM_MAX_MODEL_LEN` (default 32768). Both feed `LLM_NUM_CTX` |
+| Context window | MLX: native 262K from the model `config.json`. llama.cpp: `-c LLM_MAX_MODEL_LEN` (default 32768), which also feeds `LLM_NUM_CTX` |
 | Reasoning | **Always on.** The server puts the thinking trace in `reasoning_content` and the answer/tool call in `content`; `llm.chat()` prints the trace in dim text and keeps it out of the message history |
 | Max tokens | `LLM_MAX_TOKENS` (default 4096) caps reasoning **plus** answer; a trace alone can be hundreds of tokens |
 | Embeddings | Local in-process `langchain_huggingface.HuggingFaceEmbeddings` (`.env`: `EMBED_MODEL`, default `sentence-transformers/all-MiniLM-L6-v2`) — CPU or CUDA, no change needed |
@@ -192,11 +192,11 @@ User query
 
 ---
 
-## 7. LLM Server Integration (mlx_lm.server / vLLM / llama.cpp)
+## 7. LLM Server Integration (mlx_lm.server / llama.cpp)
 
-All three backends speak the OpenAI `/v1` protocol, so the agent is unchanged.
+Both backends speak the OpenAI `/v1` protocol, so the agent is unchanged.
 `config.py` picks the backend and its default model; `scripts/serve.sh` starts
-the matching server. `LLM_BACKEND=mlx|vllm|llamacpp` overrides the detection.
+the matching server. `LLM_BACKEND=mlx|llamacpp` overrides the detection.
 `serve.sh` sources `.env` with the same `python-dotenv` parser the agent uses, so
 the server and client cannot disagree about the model.
 
@@ -207,7 +207,7 @@ bash scripts/setup.sh     # agent deps + mlx-lm >= 0.31
 bash scripts/serve.sh     # mlx_lm.server --model <MLX repo> --port 8080
 ```
 
-The server speaks the OpenAI `/v1` protocol at `http://localhost:8080/v1`. `config.py` points `ChatOpenAI` at `LLM_BASE_URL`. Embeddings run in-process (no server) via `langchain_huggingface.HuggingFaceEmbeddings`.
+The server speaks the OpenAI `/v1` protocol at `http://localhost:8080/v1`. `config.py` points `ReasoningChatOpenAI` at `LLM_BASE_URL`. Embeddings run in-process (no server) via `langchain_huggingface.HuggingFaceEmbeddings`.
 
 > **Lazy model load.** The server binds the port immediately and loads the weights on the first request — silence after "Download complete" means *ready*, not stuck. The first generation request pays the model-load cost.
 
@@ -217,44 +217,15 @@ The server speaks the OpenAI `/v1` protocol at `http://localhost:8080/v1`. `conf
 
 > **Requires `mlx-lm >= 0.31`** (the `qwen3_5` architecture in this model is unsupported by older releases; upgrade with `pip install --upgrade mlx-lm`).
 
-### Linux + NVIDIA — `vllm serve`
+### Linux / other — `llama-server` (GGUF)
 
 ```bash
-bash scripts/setup.sh     # agent deps + vLLM in .venv-vllm
-bash scripts/serve.sh     # vllm serve <BF16 repo> --quantization bitsandbytes --max-model-len 32768
-```
-
-| Requirement | Value |
-|---|---|
-| OS | Linux (WSL2 works; no native Windows) |
-| Python | 3.11–3.14 for the server |
-| GPU | compute capability ≥ 7.5 (T4, RTX 20xx and newer) |
-| Driver | ≥ 580 for current vLLM (CUDA 13 wheels); ≥ 570 with vLLM 0.32.0 (last CUDA 12.9 build) |
-| Host CUDA toolkit | not needed — the wheel ships its own runtime; an old driver fails at the first request with `CUBLAS_STATUS_NOT_INITIALIZED` |
-| Model | `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` (BF16 safetensors, ~19 GB) — the MLX repo cannot be loaded here |
-| VRAM | 16 GB with the default 4-bit load; drop `--quantization` on ≥ 24 GB cards |
-
-> **Separate env.** vLLM pins an exact torch build, so `setup.sh` installs it into
-> `.venv-vllm` instead of the agent env; `serve.sh` prefers `.venv-vllm/bin/vllm`.
-
-> **Context window:** vLLM reserves KV cache from what is left after the weights,
-> so `serve.sh` passes `--max-model-len` (`LLM_MAX_MODEL_LEN`, default 32768).
-> `config.py` reads the same value into `LLM_NUM_CTX`, which drives the agent's
-> context bar and its compression trigger — otherwise the agent would assume a
-> 262K window and send prompts the server rejects.
-
-> **bitsandbytes** needs the out-of-tree plugin (`vllm-bnb-plugin`); `setup.sh`
-> installs it together with vLLM. It works on every NVIDIA generation from Volta
-> up, unlike FP8 (Ada/Hopper only).
-
-### llama.cpp — `llama-server` (GGUF)
-
-```bash
+bash scripts/setup.sh     # agent deps; llama.cpp ships as a binary
 bash scripts/serve.sh     # llama-server -m <gguf> -c 32768 -ngl 99 --reasoning on
 ```
 
-Used when the weights exist only as GGUF (vLLM 0.35 cannot load GGUF) or when
-the single-binary server is preferred.
+This is the default backend off Apple Silicon. llama.cpp serves GGUF files
+directly and needs no Python server environment.
 
 | Requirement | Value |
 |---|---|
@@ -302,14 +273,14 @@ All values read from env vars with sensible defaults. Key settings:
 
 ```bash
 # Models
-LLM_BACKEND=mlx                # mlx | vllm | llamacpp; auto-detected
+LLM_BACKEND=mlx                # mlx | llamacpp; auto-detected
 LLM_MODEL=Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit
 LLM_BASE_URL=http://localhost:8080/v1
 LLM_API_KEY=not-needed
 LLM_TEMPERATURE=0.25
 LLM_MAX_TOKENS=4096            # reasoning trace + answer share this budget
 LLM_TIMEOUT=180
-LLM_MAX_MODEL_LEN=32768        # vLLM --max-model-len / llama.cpp -c
+LLM_MAX_MODEL_LEN=32768        # llama.cpp -c
 
 # Embeddings (local in-process)
 EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
@@ -376,7 +347,7 @@ tiny-deep-researcher/
 │
 └── scripts/
     ├── setup.sh            # pip install + LLM server setup
-    └── serve.sh            # Launch mlx_lm.server / vLLM / llama-server
+    └── serve.sh            # Launch mlx_lm.server / llama-server
 ```
 
 > Note: the removed LangGraph pipeline (`nodes.py` / `graph.py` / `state.py`) is no longer in the repo; §1–§13 describe it as design history.
@@ -576,7 +547,7 @@ user query
                     │
                     ▼
    DuckDuckGo (ddgs) · trafilatura · Chroma (./advanced_memory/)
-   LLM: OpenAI /v1 at LLM_BASE_URL (mlx_lm.server / vLLM / llama.cpp)
+   LLM: OpenAI /v1 at LLM_BASE_URL (mlx_lm.server / llama.cpp)
 ```
 
 ### 14.1 Layout
@@ -664,7 +635,7 @@ flowchart LR
     base --> ddg[("DuckDuckGo (ddgs)")]
     base --> web[("Web pages (urllib + trafilatura)")]
     base --> hf[("MiniLM embeddings, in-process")]
-    llm --> srv[("LLM server :8080 — mlx_lm.server, vLLM or llama.cpp")]
+    llm --> srv[("LLM server :8080 — mlx_lm.server or llama.cpp")]
     mem --> chroma[("./advanced_memory (Chroma)")]
 ```
 

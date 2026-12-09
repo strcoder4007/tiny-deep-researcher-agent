@@ -19,12 +19,12 @@ PY
 )"
 fi
 
-# Same rule as research_agent/config.py: MLX on Apple Silicon, vLLM elsewhere.
+# Same rule as research_agent/config.py: MLX on Apple Silicon, llama.cpp elsewhere.
 if [ -z "${LLM_BACKEND:-}" ]; then
   if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
     LLM_BACKEND=mlx
   else
-    LLM_BACKEND=vllm
+    LLM_BACKEND=llamacpp
   fi
 fi
 
@@ -72,9 +72,9 @@ if [ "${LLM_BACKEND}" = "mlx" ]; then
   # macOS wheels have no CUDA dependencies, so nothing to pre-pin.
   pip_retry "${PY}" -r requirements.txt
 else
-  # This env only runs the MiniLM embedder on CPU; vLLM installs its own CUDA
-  # torch into .venv-vllm below.  Pre-installing the CPU wheel stops pip from
-  # pulling ~4 GB of nvidia-* wheels that the agent env never uses.
+  # The agent env only runs the MiniLM embedder, and the LLM server is a
+  # separate llama-server binary. Pre-installing the CPU torch wheel stops pip
+  # from pulling ~4 GB of nvidia-* wheels that the agent env never uses.
   pip_retry "${PY}" torch --index-url https://download.pytorch.org/whl/cpu
   pip_retry "${PY}" -r requirements.txt
 fi
@@ -98,41 +98,6 @@ elif [ "${LLM_BACKEND}" = "llamacpp" ]; then
     echo "  NVIDIA), extract it under ${LLAMA_ROOT}, then run scripts/serve.sh." >&2
   fi
   echo "Model: ${LLM_MODEL:-~/.local/models/Qwen3.5-9B-Q4_K_M.gguf}"
-else
-  echo "=== Installing vLLM in its own env (.venv-vllm) ==="
-  echo "vLLM pins its own torch build, so it must not share the agent env."
-  UV_BIN=""
-  if command -v uv >/dev/null 2>&1; then
-    UV_BIN="uv"
-  elif [ -x .venv/bin/uv ]; then
-    UV_BIN=".venv/bin/uv"
-  fi
-
-  if [ ! -d .venv-vllm ]; then
-    if [ -n "${UV_BIN}" ]; then
-      "${UV_BIN}" venv .venv-vllm
-    else
-      python -m venv .venv-vllm
-      .venv-vllm/bin/python -m pip install --upgrade pip
-    fi
-  fi
-
-  if [ -n "${UV_BIN}" ]; then
-    for attempt in $(seq 1 "${PIP_ATTEMPTS}"); do
-      if "${UV_BIN}" pip install --python .venv-vllm/bin/python \
-        vllm vllm-bnb-plugin bitsandbytes --torch-backend=auto; then
-        break
-      fi
-      echo "uv attempt ${attempt} failed; retrying" >&2
-      sleep 5
-    done
-  else
-    pip_retry .venv-vllm/bin/python vllm vllm-bnb-plugin bitsandbytes
-  fi
-
-  .venv-vllm/bin/vllm download-kernels ||
-    echo "warning: download-kernels failed; vLLM will compile kernels at startup"
-  echo "NVIDIA driver must be >= 580 for current vLLM (>= 570 with vLLM 0.32.0)."
 fi
 
 echo ""
@@ -170,22 +135,6 @@ if failed:
     raise SystemExit(f"\n{len(failed)} dependency check(s) failed: {', '.join(failed)}")
 print("\nAll agent dependencies import and work.")
 PY
-
-if [ "${LLM_BACKEND}" = "vllm" ]; then
-  echo ""
-  echo "=== Verifying vLLM ==="
-  .venv-vllm/bin/python - <<'PY'
-import torch
-import vllm
-
-print(f"  ok    vllm {vllm.__version__}")
-print(f"  ok    torch {torch.__version__} (cuda available: {torch.cuda.is_available()})")
-if torch.cuda.is_available():
-    print(f"  ok    gpu {torch.cuda.get_device_name(0)}")
-else:
-    raise SystemExit("CUDA is not visible to torch inside .venv-vllm")
-PY
-fi
 
 echo ""
 echo "=== Setup complete ==="

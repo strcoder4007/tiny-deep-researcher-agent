@@ -18,7 +18,7 @@ from langsmith import uuid7
 EXAMPLE_QUERIES = [
     "I have a budget of $2,500 to build a local AI workstation for running 30B-70B quantized language models. Research the optimal CPU, GPU, RAM, motherboard, SSD, cooling, and power supply. Compare at least three complete builds, estimate real-world inference speeds, upgrade paths, energy consumption, and cost per token generated. Recommend the best value configuration for the next five years.",
     "What are the new open source llms released this week?",
-    "Design a local-first AI coding assistant capable of serving 100 concurrent users on a single RTX 4090. Compare vLLM, SGLang, TensorRT-LLM, llama.cpp, and ExLlamaV2, covering KV cache management, continuous batching, speculative decoding, memory usage, latency, throughput, and deployment architecture. End with a production-ready recommendation and implementation roadmap.",
+    "Design a local-first AI coding assistant capable of serving 100 concurrent users on a single RTX 4090. Compare llama.cpp, SGLang, TensorRT-LLM, and ExLlamaV2, covering KV cache management, continuous batching, speculative decoding, memory usage, latency, throughput, and deployment architecture. End with a production-ready recommendation and implementation roadmap.",
 ]
 
 

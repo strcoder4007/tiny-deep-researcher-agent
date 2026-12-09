@@ -13,15 +13,13 @@ old LangGraph research pipeline (`nodes.py` / `graph.py` / `state.py`) has
 been **removed**; HLD.md §1–§13 preserves it as design history.
 
 **Target hardware:** Apple Silicon Mac with ~16 GB unified memory (`mlx_lm.server`),
-a Linux box with an NVIDIA GPU of 16 GB+ VRAM (`vllm serve`), or anything that
-runs `llama-server` for a GGUF. The agent code is backend-agnostic; only the
-default model and `scripts/serve.sh` differ.
+or anything that runs `llama-server` for a GGUF. The agent code is
+backend-agnostic; only the default model and `scripts/serve.sh` differ.
 
 **Core models (configurable via `.env`):**
 - LLM: `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` served by `mlx_lm.server`
-  on Apple Silicon; `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` served by vLLM
-  (4-bit load) on NVIDIA; or a local `Qwen3.5-9B-Q4_K_M.gguf` served by
-  `llama-server`. Chat model only, **reasoning always on**.
+  on Apple Silicon, or a local `Qwen3.5-9B-Q4_K_M.gguf` served by
+  `llama-server` everywhere else. Chat model only, **reasoning always on**.
 - Embeddings: `sentence-transformers/all-MiniLM-L6-v2` in-process (384d).
 
 ---
@@ -32,7 +30,7 @@ default model and `scripts/serve.sh` differ.
 |---|---|
 | Agent loop | Custom tool-calling loop (`agent.py`); no framework |
 | Tool registry | `@tool` decorator + auto-discovery (`research_agent/tools/`) |
-| LLM | `mlx_lm.server` (Apple Silicon), `vllm serve` (Linux + NVIDIA) or `llama-server` (GGUF), all OpenAI-compatible; client is `ReasoningChatOpenAI`, a `ChatOpenAI` subclass that keeps `reasoning_content` |
+| LLM | `mlx_lm.server` (Apple Silicon) or `llama-server` (GGUF), both OpenAI-compatible; client is `ReasoningChatOpenAI`, a `ChatOpenAI` subclass that keeps `reasoning_content` |
 | Embeddings | `langchain_huggingface.HuggingFaceEmbeddings` (in-process) |
 | Vector DB | Chroma (persisted to `./advanced_memory/`) |
 | Text splitting | `RecursiveCharacterTextSplitter` (chunk=1000, overlap=100) |
@@ -78,7 +76,7 @@ tiny-deep-researcher/
 │
 └── scripts/
     ├── setup.sh            # pip install helper (agent deps + LLM server)
-    └── serve.sh            # Launch mlx_lm.server, vLLM or llama-server
+    └── serve.sh            # Launch mlx_lm.server or llama-server
 ```
 
 ---
@@ -124,12 +122,12 @@ Submodules are auto-imported on package import; no other wiring. Shared
 
 ---
 
-## LLM Server (mlx_lm.server / vLLM / llama.cpp)
+## LLM Server (mlx_lm.server / llama.cpp)
 
-`bash scripts/setup.sh` installs the agent deps plus the server for this
-machine; `bash scripts/serve.sh` starts it. Both pick the backend the same way
-`config.py` does: `mlx` on macOS arm64, `vllm` elsewhere. `LLM_BACKEND=llamacpp`
-selects `llama-server` for a GGUF.
+`bash scripts/setup.sh` installs the agent deps; `bash scripts/serve.sh` starts
+the server. Both pick the backend the same way `config.py` does: `mlx` on macOS
+arm64, `llamacpp` elsewhere. `LLM_BACKEND=llamacpp` selects `llama-server` for
+a GGUF.
 
 **Reasoning is always on** (`--reasoning on` for llama.cpp). The thinking trace
 goes to `reasoning_content`, kept separate from `content`; `llm.chat()` prints
@@ -153,22 +151,21 @@ mlx_lm.server \
 - The model's native 262K context comes from its `config.json`; there is no
   server flag for it.
 
-**Linux + NVIDIA (vLLM)**
+**Linux / other (llama.cpp)**
 
 ```bash
-vllm serve "Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash" \
+llama-server \
+  -m ~/.local/models/Qwen3.5-9B-Q4_K_M.gguf \
   --host 127.0.0.1 --port 8080 \
-  --quantization bitsandbytes \
-  --max-model-len 32768
+  -c 32768 -ngl 99 --reasoning on
 ```
 
-- **Needs:** Linux (WSL2 ok), Python 3.11–3.14, GPU compute capability ≥ 7.5,
-  NVIDIA driver ≥ 580 (≥ 570 with vLLM 0.32.0). No host CUDA toolkit.
-- **Own env:** vLLM pins its own torch, so `setup.sh` puts it in `.venv-vllm`.
-- **Model:** the MLX repo cannot be loaded here; the BF16 repo is ~19 GB and is
-  loaded 4-bit to fit 16 GB VRAM.
-- **Context:** `--max-model-len` (`LLM_MAX_MODEL_LEN`) also feeds `LLM_NUM_CTX`,
-  so the agent's compression trigger matches the served window.
+- **Needs:** `llama-server` on `PATH`, or an extracted release under
+  `$LLAMACPP_HOME` (default `~/.local/llama.cpp/llama-*/`).
+- **Model:** any GGUF; the default Q4_K_M is ~5.3 GB, so `-ngl 99` fits a
+  16 GB card with room for the KV cache.
+- **Context:** `-c` (`LLM_MAX_MODEL_LEN`) also feeds `LLM_NUM_CTX`, so the
+  agent's compression trigger matches the served window.
 
 ---
 

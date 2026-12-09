@@ -5,25 +5,22 @@ from pathlib import Path
 # Model configuration
 # The agent only speaks the OpenAI-compatible HTTP API, so the backend decides
 # nothing at runtime except the default model and how scripts/serve.sh starts
-# the server.  "mlx" on Apple Silicon, "vllm" or "llamacpp" on Linux + NVIDIA.
+# the server.  "mlx" on Apple Silicon, "llamacpp" everywhere else.
 def _detect_backend() -> str:
     if platform.system() == "Darwin" and platform.machine() == "arm64":
         return "mlx"
-    return "vllm"
+    return "llamacpp"
 
 
 LLM_BACKEND = os.getenv("LLM_BACKEND", _detect_backend()).lower()
 _DEFAULT_MODELS = {
-    # MLX-only 4-bit conversion: cannot be loaded on NVIDIA.
+    # MLX-only 4-bit conversion.
     "mlx": "Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit",
-    # Same weights in BF16 safetensors. vLLM quantizes them to 4-bit at load
-    # time (--quantization bitsandbytes) so they fit a 16 GB card.
-    "vllm": "Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash",
-    # llama.cpp serves GGUF files directly (vLLM 0.35 has no GGUF loader).
-    # Defaults to the local Q4_K_M download; override with LLM_MODEL (a .gguf
-    # path, or an HF repo id that llama-server can pull with -hf).
-    # llama-server serves the model under this exact string when no --alias is
-    # given, so the agent and scripts/serve.sh agree without extra flags.
+    # llama.cpp serves GGUF files directly. Defaults to the local Q4_K_M
+    # download; override with LLM_MODEL (a .gguf path, or an HF repo id that
+    # llama-server can pull with -hf). llama-server serves the model under this
+    # exact string when no --alias is given, so the agent and scripts/serve.sh
+    # agree without extra flags.
     "llamacpp": str(Path.home() / ".local" / "models" / "Qwen3.5-9B-Q4_K_M.gguf"),
 }
 if LLM_BACKEND not in _DEFAULT_MODELS:
@@ -35,13 +32,13 @@ LLM_MODEL = os.getenv("LLM_MODEL", _DEFAULT_MODELS[LLM_BACKEND])
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:8080/v1")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "not-needed")
 # Served context window. MLX uses the model's native 262K (no server flag);
-# vLLM is started with --max-model-len and llama-server with -c, both of which
-# have to leave room for the KV cache, so the default is smaller there. Used
-# for context tracking and for the compression trigger in the agent loop.
+# llama-server is started with -c, which has to leave room for the KV cache,
+# so the default is smaller there. Used for context tracking and for the
+# compression trigger in the agent loop.
 LLM_MAX_MODEL_LEN = int(
     os.getenv(
         "LLM_MAX_MODEL_LEN",
-        "32768" if LLM_BACKEND in ("vllm", "llamacpp") else "262144",
+        "32768" if LLM_BACKEND == "llamacpp" else "262144",
     )
 )
 LLM_NUM_CTX = int(os.getenv("LLM_NUM_CTX", str(LLM_MAX_MODEL_LEN)))
@@ -207,7 +204,6 @@ _DEFAULT_PREFERRED_DOMAINS = [
     "tensorflow.org",
     "huggingface.co",
     "onnx.ai",
-    "vllm.ai",
     "llamaindex.ai",
     "langchain.com",
     "numpy.org",
