@@ -137,7 +137,7 @@ STREAM_FINAL = os.getenv("STREAM_FINAL", "1") == "1"
 # timings, so a run can be replayed/debugged without re-running the model.
 TRAFFIC_LOG = os.getenv("TRAFFIC_LOG", "1") == "1"
 TRAFFIC_LOG_DIR = Path(os.getenv("TRAFFIC_LOG_DIR", "logs"))
-TRAFFIC_MAX_CHARS = int(os.getenv("TRAFFIC_MAX_CHARS", "4000"))
+TRAFFIC_MAX_CHARS = int(os.getenv("TRAFFIC_MAX_CHARS", "20000"))
 
 # Markdown report export (CLI --report, or REPORT_DIR default path).
 REPORT_DIR = Path(os.getenv("REPORT_DIR", "reports"))

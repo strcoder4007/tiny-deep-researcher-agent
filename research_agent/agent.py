@@ -88,6 +88,12 @@ def _looks_like_failed_tool_call(text: str) -> bool:
         s = s[3:].lstrip()
         if s.lower().startswith("json"):
             s = s[4:].lstrip()
+    if s.startswith("<tool_call"):
+        return True
+    head = s[:400]
+    if '"tool"' in head and "```" in head:
+        # Prose-prefixed fenced tool call that failed to parse.
+        return True
     return (s.startswith("{") or s.startswith("[")) and '"tool"' in s[:200]
 
 
@@ -642,7 +648,9 @@ def run(
                             "tool call but was incomplete or malformed and was NOT "
                             "executed (truncated by the output budget, or invalid "
                             "JSON escaping). "
-                            "Retry with a complete, valid JSON payload."
+                            "Retry with a complete, valid JSON payload in exactly "
+                            "this format: ```json {\"tool\": \"<name>\", \"args\": {...}} ``` "
+                            "Do not use XML <tool_call> tags."
                         ),
                         additional_kwargs={"step": step},
                     )

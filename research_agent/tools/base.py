@@ -997,11 +997,12 @@ def _extract_json_object(text: str) -> Optional[dict]:
         return _loads_json_loose(cleaned)
     except Exception:
         pass
-    # Find the first balanced {...} span.
-    start = cleaned.find("{")
-    if start == -1:
+    # Find the first balanced {...} / [...] span, tolerating prose before it.
+    starts = [i for i in (cleaned.find("{"), cleaned.find("[")) if i != -1]
+    if not starts:
         return None
-    depth = 0
+    start = min(starts)
+    stack: list[str] = []
     in_str = False
     esc = False
     for i in range(start, len(cleaned)):
@@ -1016,16 +1017,31 @@ def _extract_json_object(text: str) -> Optional[dict]:
             continue
         if ch == '"':
             in_str = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if not stack:
+                break
+            opening = stack.pop()
+            if (opening == "{") != (ch == "}"):
+                break  # mismatched closer — not a clean candidate
+            if not stack:
                 candidate = cleaned[start : i + 1]
                 try:
                     return _loads_json_loose(candidate)
                 except Exception:
                     return None
+    # Unbalanced to EOF (e.g. prose + fenced JSON missing its outer
+    # brace): if we're not mid-string, the rest is the candidate and
+    # loose parsing repairs the missing closers.
+    if stack and not in_str:
+        candidate = cleaned[start:].rstrip()
+        if candidate.endswith("```"):
+            candidate = candidate[:-3].rstrip()
+        try:
+            return _loads_json_loose(candidate)
+        except Exception:
+            return None
     return None
 
 

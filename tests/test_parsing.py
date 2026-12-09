@@ -106,3 +106,108 @@ def test_parse_truncated_mid_string_not_repaired():
         )
         is None
     )
+
+
+def test_parse_native_xml_tool_call():
+    text = (
+        "<tool_call>\n<function=read_file>\n<parameter=path>snake.html</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    assert _parse_tool_calls(text) == [
+        {"tool": "read_file", "args": {"path": "snake.html"}}
+    ]
+
+
+def test_parse_xml_typed_params():
+    text = (
+        "<tool_call><function=web_search><parameter=query>cats</parameter>"
+        "<parameter=max_results>5</parameter></function></tool_call>"
+    )
+    assert _parse_tool_calls(text) == [
+        {"tool": "web_search", "args": {"query": "cats", "max_results": 5}}
+    ]
+
+
+def test_parse_hybrid_fragment_from_traffic():
+    # Exact malformation from a real run: JSON fragment inside XML tags,
+    # with a stray second colon ("path": "snake.html").
+    text = (
+        '<tool_call>\n{"read_file": "path": "snake.html"}\n'
+        "</parameter>\n</function>\n</tool_call>"
+    )
+    assert _parse_tool_calls(text) == [
+        {"tool": "read_file", "args": {"path": "snake.html"}}
+    ]
+
+
+def test_parse_single_key_shorthand():
+    assert _parse_tool_calls('{"read_file": {"path": "x.txt"}}') == [
+        {"tool": "read_file", "args": {"path": "x.txt"}}
+    ]
+
+
+def test_failed_tool_call_detector_covers_xml():
+    from research_agent.agent import _looks_like_failed_tool_call
+
+    assert _looks_like_failed_tool_call(
+        '<tool_call>\n{"read_file": "path": "x"}\n</tool_call>'
+    )
+    assert not _looks_like_failed_tool_call("The answer uses <tool_call> tags sometimes.")
+
+
+def test_parse_prose_prefix_missing_outer_brace():
+    # Exact shape of the failed simple-snake run: prose, then fenced
+    # JSON missing its outer closing brace.
+    text = (
+        "I'll create a simple snake game and save it to the workspace.\n\n"
+        '```json\n{"tool": "write_file", "args": {"path": "snake.html", '
+        '"content": "<html></html>"}\n```'
+    )
+    assert _parse_tool_calls(text) == [
+        {"tool": "write_file", "args": {"path": "snake.html", "content": "<html></html>"}}
+    ]
+
+
+def test_parse_prose_prefix_literal_newlines_missing_brace():
+    text = (
+        "Writing the file now.\n\n"
+        '```json\n{"tool": "write_file", "args": {"path": "s.html", '
+        '"content": "<html>\n</html>"}'
+    )
+    calls = _parse_tool_calls(text)
+    assert calls is not None
+    assert calls[0]["args"]["content"] == "<html>\n</html>"
+
+
+def test_failed_detector_covers_prose_prefixed_fence():
+    from research_agent.agent import _looks_like_failed_tool_call
+
+    bad = 'Creating it now.\n\n```json\n{"tool": "write_file", "args": {"path": "x", "content": "abc'
+    assert _looks_like_failed_tool_call(bad)
+    assert not _looks_like_failed_tool_call(
+        "Creating it now.\n\nHere is the result you asked for."
+    )
+
+
+def test_salvage_unescaped_quotes_and_missing_brace():
+    # Write payload poisoned by raw double quotes inside the HTML content
+    # (invalid JSON for any strict/loose parser), missing outer brace,
+    # prose prefix — boundary salvage recovers path + full content.
+    text = (
+        "I'll create the game and save it now.\n\n```json\n"
+        '{"tool": "write_file", "args": {"path": "s.html", '
+        '"content": "<html>\\n<meta charset="UTF-8">\\n</html>"}'
+    )
+    calls = _parse_tool_calls(text)
+    assert calls is not None
+    assert calls[0]["tool"] == "write_file"
+    assert calls[0]["args"]["path"] == "s.html"
+    assert calls[0]["args"]["content"] == '<html>\n<meta charset="UTF-8">\n</html>'
+
+
+def test_salvage_refuses_mid_string_truncation():
+    text = (
+        '{"tool": "write_file", "args": {"path": "s.html", '
+        '"content": "<html><head><title>Snake'
+    )
+    assert _parse_tool_calls(text) is None
