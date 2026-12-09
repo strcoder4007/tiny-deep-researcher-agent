@@ -64,6 +64,11 @@ SEARCH_RESULTS_PER_QUERY = int(os.getenv("SEARCH_RESULTS_PER_QUERY", "5"))
 # (HLD §13.17). Kept deliberately small: more requests make the throttle worse.
 SEARCH_ATTEMPTS = max(1, int(os.getenv("SEARCH_ATTEMPTS", "2")))
 SEARCH_RETRY_BACKOFF = float(os.getenv("SEARCH_RETRY_BACKOFF", "3"))
+# Some networks cannot reach DuckDuckGo at all (connection timeouts rather
+# than throttling). When a DDG cycle fails, fall back to Bing's HTML results
+# and skip DDG for this cooldown so later searches don't pay the timeout again.
+SEARCH_FALLBACK = os.getenv("SEARCH_FALLBACK", "1") == "1"
+SEARCH_FALLBACK_COOLDOWN = int(os.getenv("SEARCH_FALLBACK_COOLDOWN", "600"))
 FETCH_CONCURRENCY = int(os.getenv("FETCH_CONCURRENCY", "4"))
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "15"))
 # TTL (seconds) for the in-memory web_search cache; follow-up turns often

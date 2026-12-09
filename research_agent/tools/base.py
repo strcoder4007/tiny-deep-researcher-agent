@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
+import html
 import json
 import math
 import threading
@@ -9,6 +11,7 @@ import time
 import urllib.parse
 import urllib.request
 import zlib
+from html.parser import HTMLParser
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple, cast
@@ -16,8 +19,14 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 from langsmith import traceable
 try:  # prefer new package name
     from ddgs import DDGS
+    from ddgs.exceptions import TimeoutException as _DDGTimeout
 except ImportError:  # fallback to legacy package
     from duckduckgo_search import DDGS
+    try:
+        from duckduckgo_search.exceptions import TimeoutException as _DDGTimeout
+    except ImportError:  # pragma: no cover - very old releases
+        _DDGTimeout = TimeoutError  # type: ignore[assignment,misc]
+_DDG_TIMEOUTS = (_DDGTimeout,)
 try:  # langchain 0.3+
     from langchain_text_splitters import RecursiveCharacterTextSplitter
 except ImportError:  # fallback for older langchain versions
@@ -295,6 +304,11 @@ def _ddg_text(
                 return list(search.text(query, backend=backend, **kwargs))
             except Exception as exc:  # noqa: BLE001 - retry, then next backend
                 last_exc = exc
+                if isinstance(exc, _DDG_TIMEOUTS):
+                    # A connection-level timeout means the host is unreachable;
+                    # the other backends use the same host, so retrying just
+                    # burns another timeout before the Bing fallback.
+                    raise
                 if attempt + 1 < config.SEARCH_ATTEMPTS:
                     # DDG throttles per IP and reports it as "No results
                     # found."; a short pause before the retry usually clears it.
@@ -303,7 +317,153 @@ def _ddg_text(
     raise last_exc
 
 
-@traceable(run_type="tool", name="DuckDuckGo Search")
+# ---------------------------------------------------------------------------
+# Bing fallback
+#
+# DuckDuckGo is unreachable from some networks: every request times out at the
+# TCP level (not a "no results" throttle). Retrying it on every search would
+# waste ~50 s per call, so a full failed cycle marks DDG down for a cooldown and
+# the search goes to Bing's HTML results instead.
+# ---------------------------------------------------------------------------
+
+_ddg_down_until = 0.0
+_ddg_down_lock = threading.Lock()
+
+
+def _ddg_is_down() -> bool:
+    with _ddg_down_lock:
+        return time.monotonic() < _ddg_down_until
+
+
+def _mark_ddg_down() -> None:
+    global _ddg_down_until
+    with _ddg_down_lock:
+        _ddg_down_until = time.monotonic() + config.SEARCH_FALLBACK_COOLDOWN
+
+
+def _decode_bing_href(href: str) -> str:
+    """Return the real URL from Bing's ``/ck/a?...&u=a1<base64>`` redirect."""
+    href = html.unescape(href or "")
+    if not href:
+        return ""
+    parsed = urllib.parse.urlparse(href)
+    if parsed.netloc.endswith("bing.com") and parsed.path.startswith("/ck/"):
+        target = urllib.parse.parse_qs(parsed.query).get("u", [""])[0]
+        if not target.startswith("a1"):
+            return ""
+        payload = target[2:]
+        payload += "=" * (-len(payload) % 4)
+        try:
+            return base64.urlsafe_b64decode(payload).decode("utf-8", "replace")
+        except Exception:
+            return ""
+    return href if href.startswith(("http://", "https://")) else ""
+
+
+class _BingParser(HTMLParser):
+    """Extract organic results (``li.b_algo``) from a Bing results page."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: List[Dict[str, str]] = []
+        self._algo = 0
+        self._in_h2 = False
+        self._in_link = False
+        self._in_caption = False
+        self._href = ""
+        self._title: List[str] = []
+        self._snippet: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        attrs_dict = dict(attrs)
+        classes = (attrs_dict.get("class") or "").split()
+        if tag == "li" and "b_algo" in classes:
+            self._algo += 1
+            self._href = ""
+            self._title = []
+            self._snippet = []
+        elif self._algo:
+            if tag == "h2":
+                self._in_h2 = True
+            elif tag == "a" and self._in_h2 and not self._href:
+                self._href = attrs_dict.get("href") or ""
+                self._in_link = True
+            elif tag == "div" and "b_caption" in classes:
+                self._in_caption = True
+            elif tag == "p" and ("b_lineclamp" in classes or self._in_caption):
+                self._in_caption = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self._in_link = False
+        elif tag == "h2":
+            self._in_h2 = False
+        elif tag == "p" and self._in_caption:
+            self._in_caption = False
+        elif tag == "li" and self._algo:
+            url = _decode_bing_href(self._href)
+            if url:
+                self.results.append(
+                    {
+                        "url": url,
+                        "title": " ".join("".join(self._title).split()),
+                        "snippet": " ".join("".join(self._snippet).split()),
+                    }
+                )
+            self._algo = max(0, self._algo - 1)
+            self._in_caption = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_link:
+            self._title.append(data)
+        elif self._in_caption:
+            self._snippet.append(data)
+
+
+def _bing_text(
+    query: str, max_results: int, timelimit: Optional[str] = None
+) -> List[Dict[str, str]]:
+    # Without an explicit market, Bing sometimes answers from a regional
+    # "news" index that ignores the actual query terms.
+    params: Dict[str, str] = {
+        "q": query,
+        "count": str(max(10, max_results)),
+        "mkt": "en-US",
+        "setlang": "en-us",
+    }
+    # Bing freshness filters: ez1 = past day, ez2 = past week, ez3 = past month.
+    freshness = {"d": "ez1", "w": "ez2", "m": "ez3"}.get(timelimit or "")
+    if freshness:
+        params["filters"] = f'ex1:"{freshness}"'
+    url = f"https://www.bing.com/search?{urllib.parse.urlencode(params)}"
+    headers = {
+        "User-Agent": _BROWSER_UA,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    last_error: Optional[Exception] = None
+    for attempt in range(config.SEARCH_ATTEMPTS):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=config.REQUEST_TIMEOUT) as resp:
+                page = resp.read().decode("utf-8", "replace")
+            parser = _BingParser()
+            parser.feed(page)
+            if parser.results:
+                return parser.results[:max_results]
+            last_error = None
+        except Exception as exc:  # noqa: BLE001 - retry, then give up
+            last_error = exc
+        if attempt + 1 < config.SEARCH_ATTEMPTS:
+            # Bing sometimes answers a burst with a challenge page (no
+            # li.b_algo); a short pause usually clears it.
+            time.sleep(config.SEARCH_RETRY_BACKOFF * (attempt + 1))
+    if last_error is not None:
+        raise last_error
+    return []
+
+
+@traceable(run_type="tool", name="Web Search")
 def run_ddg_search(
     query: str,
     max_results: int,
@@ -323,7 +483,27 @@ def run_ddg_search(
         date_to=date_to,
     )
     search = _get_ddg_session()
-    results = _ddg_text(search, search_query, max_results, effective_limit)
+    results: List[Dict[str, Any]] = []
+    ddg_error: Optional[Exception] = None
+    if config.SEARCH_FALLBACK and _ddg_is_down():
+        # A previous DDG cycle already timed out; go straight to the fallback.
+        pass
+    else:
+        try:
+            results = _ddg_text(search, search_query, max_results, effective_limit)
+        except Exception as exc:  # noqa: BLE001 - fall through to Bing
+            ddg_error = exc
+            if config.SEARCH_FALLBACK:
+                _mark_ddg_down()
+    if not results and config.SEARCH_FALLBACK:
+        try:
+            results = _bing_text(search_query, max_results, effective_limit)
+        except Exception:
+            if ddg_error is not None:
+                raise ddg_error
+            raise
+    if ddg_error is not None and not results:
+        raise ddg_error
     cleaned = []
     for item in results:
         url = str(item.get("href") or item.get("url") or "")

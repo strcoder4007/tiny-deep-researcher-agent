@@ -34,7 +34,7 @@ backend-agnostic; only the default model and `scripts/serve.sh` differ.
 | Embeddings | `langchain_huggingface.HuggingFaceEmbeddings` (in-process) |
 | Vector DB | Chroma (persisted to `./advanced_memory/`) |
 | Text splitting | `RecursiveCharacterTextSplitter` (chunk=1000, overlap=100) |
-| Search | DuckDuckGo (`ddgs`) |
+| Search | DuckDuckGo (`ddgs`), Bing HTML fallback when DDG is unreachable |
 | HTML fetching | `trafilatura` (clean markdown output) |
 | Tracing | LangSmith (optional, via env vars) |
 | Configuration | `.env` + `config.py` |
@@ -67,7 +67,7 @@ tiny-deep-researcher/
 │   └── tools/
 │       ├── __init__.py     # @tool registry, auto-discovery, catalog, init_tools
 │       ├── base.py         # factories + helpers (was tools.py)
-│       ├── web_search.py   # web_search / web_search_batch tools (DuckDuckGo)
+│       ├── web_search.py   # web_search / web_search_batch (DuckDuckGo + Bing fallback)
 │       ├── fetch_page.py   # fetch_page tool (trafilatura)
 │       ├── fetch_pages.py  # fetch_pages tool (parallel fetch)
 │       ├── code_sandbox.py # run_python tool (opt-in, SANDBOX_ENABLED=1)
@@ -186,7 +186,8 @@ llama-server \
 All env-read constants live in `config.py`; edit `.env` directly. Key keys:
 `LLM_BACKEND`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_TIMEOUT`,
 `LLM_MAX_TOKENS`, `LLM_MAX_MODEL_LEN`, `EMBED_MODEL`,
-`SEARCH_RESULTS_PER_QUERY`, `REQUEST_TIMEOUT`, `MAX_PAGE_CHARS`,
+`SEARCH_RESULTS_PER_QUERY`, `SEARCH_FALLBACK`, `SEARCH_FALLBACK_COOLDOWN`,
+`REQUEST_TIMEOUT`, `MAX_PAGE_CHARS`,
 `MAX_AGENT_STEPS`, `RESEARCH_ROUND_LIMIT`, `AUTO_FETCH_TOP_N`,
 `AUTO_FETCH_SKIP_DOMAINS`, `PREFERRED_DOMAINS`, `RETRIEVE_TOP_K`,
 `SANDBOX_ENABLED`, `SANDBOX_TIMEOUT`, `MEMORY_DIR`, `MEMORY_TOP_K`,
@@ -206,7 +207,8 @@ current loop:
   now retries across backends with a short backoff; LLM/Chroma retries are
   still absent.
 - **Token/time telemetry footer** at end of `run()` (§13.19–13.21).
-- **`s.jina.ai` / `brave` search fallback** — DDG is the only backend (§13.6).
+- **`s.jina.ai` / `brave` search fallback** — Bing covers the unreachable-DDG
+  case, but the reader-proxy/API backends are still absent (§13.6).
 - **Playwright JS fallback** for pages trafilatura can't extract (§13.10).
 - **Gradio web UI** (§13.12) and **markdown report export** (§13.9).
 

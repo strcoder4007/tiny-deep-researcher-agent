@@ -110,13 +110,15 @@ Unlike the original sub-agent design, there are **no** `Annotated[..., operator.
 
 `create_llm()` in `tools/base.py` instantiates `ReasoningChatOpenAI` against `LLM_BASE_URL` with `max_retries=2`. `ChatOpenAI` deliberately drops non-standard provider fields, so the subclass re-attaches `reasoning_content` to `additional_kwargs`; `llm.chat()` accumulates and displays it and records it in `info["reasoning"]`. `message.content` is untouched, so tool-call parsing is unaffected. Embeddings are cached in-process via `CachingEmbeddings`. The agent code is backend-agnostic: the backend only decides the default model and how `scripts/serve.sh` starts the server.
 
-### 4.2 Search: DuckDuckGo (`ddgs`)
+### 4.2 Search: DuckDuckGo (`ddgs`) with Bing fallback
 
 `run_ddg_search()` in `tools/base.py` queries DuckDuckGo via the `ddgs` library (text or news, depending on `SEARCH_TIME_LIMIT`). Results are normalized to `{url, title, snippet, published_at}`. A thread-local DDGS session singleton (`_get_ddg_session()`) is reused across calls to avoid creating new sessions per search.
 
+Some networks cannot reach DuckDuckGo at all; every request ends in a connection-level `TimeoutException` (not a "no results" throttle). On such a timeout `run_ddg_search()` stops retrying the remaining DDG backends and falls back to Bing's HTML results (`_bing_text`), decoding Bing's `/ck/a?...&u=a1<base64>` redirects. A failed DDG cycle also marks DDG down for `SEARCH_FALLBACK_COOLDOWN` seconds, so later searches skip the timeout entirely. Set `SEARCH_FALLBACK=0` to disable the fallback.
+
 `web_search_batch()` in `tools/web_search.py` runs multiple queries in parallel via `ThreadPoolExecutor`.
 
-> The original design specified `s.jina.ai` and `brave` fallbacks. These are **not** implemented in the current code — DuckDuckGo is the only backend.
+> The original design specified `s.jina.ai` and `brave` fallbacks. Bing covers the unreachable-DDG case; those two are still **not** implemented.
 
 ### 4.3 Fetch: trafilatura (parallel)
 
@@ -287,6 +289,9 @@ EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
 
 # Search / fetch
 SEARCH_RESULTS_PER_QUERY=5
+SEARCH_ATTEMPTS=2              # retries per DDG backend
+SEARCH_FALLBACK=1              # Bing when DDG times out (1=on)
+SEARCH_FALLBACK_COOLDOWN=600   # skip DDG for N seconds after a timeout
 FETCH_CONCURRENCY=4            # max parallel fetches/searches
 REQUEST_TIMEOUT=15
 MAX_PAGE_CHARS=5000
@@ -416,7 +421,8 @@ Current-loop items (details in §13.15+; legacy-pipeline items §13.1–§13.14 
 | Done | M2: memory-first follow-ups | ✅ |
 | Done | M3: memory dedup on write | ✅ |
 | P1 | Q1: fetch fallback for JS-heavy/blocked pages (reader proxy) | ⬜ |
-| P1 | Q2: search backend fallback (s.jina.ai/brave) | ⬜ |
+| Done | Q2: search backend fallback (Bing when DDG is unreachable) | ✅ |
+| P1 | Q2b: additional search backends (s.jina.ai/brave) | ⬜ |
 | P1 | Q3: citation verification | ⬜ |
 | P1 | S5: two-model split (fast decider + strong synthesizer) | ⬜ |
 | P2 | Q5: markdown report export | ⬜ |
@@ -484,10 +490,9 @@ Statuses verified against the code. Grouped by impact area: **Speed**,
   On empty trafilatura extraction, fall back to a reader proxy
   (`https://r.jina.ai/<url>`) before considering Playwright — no browser
   dependency. **Highest quality impact on this list.**
-- **Q2. Search backend fallback** (port of 13.6) — *Where:* `run_ddg_search`.
-  DDG is the only backend; when it returns < 3 results or errors, the run
-  degrades. Add the DDG → `s.jina.ai` → partial chain behind
-  `SEARCH_BACKEND`/`SEARCH_FALLBACK` (env keys already exist in `.env`).
+- **Q2b. Search backend fallback beyond Bing** (port of 13.6) — *Where:*
+  `run_ddg_search`. Bing HTML already covers the unreachable-DDG case; add
+  `s.jina.ai` / `brave` when more coverage is needed.
 - **Q3. Citation verification** (port of 13.8) — post-answer HEAD-check of
   cited URLs; flag dead/hallucinated sources in the report.
 - **Q5. Markdown report export** (was 13.9) — `reports/*.md` with frontmatter,
@@ -546,7 +551,7 @@ user query
 └──────────────────────────────────────────────────────────────┘
                     │
                     ▼
-   DuckDuckGo (ddgs) · trafilatura · Chroma (./advanced_memory/)
+   DuckDuckGo (ddgs, Bing fallback) · trafilatura · Chroma (./advanced_memory/)
    LLM: OpenAI /v1 at LLM_BASE_URL (mlx_lm.server / llama.cpp)
 ```
 

@@ -118,7 +118,7 @@ user query
 └──────────────────────────────────────────────────────────────┘
                     │
                     ▼
-   external world: DuckDuckGo · trafilatura · Chroma
+   external world: DuckDuckGo (Bing fallback) · trafilatura · Chroma
    LLM: mlx_lm.server / llama.cpp (OpenAI-compatible /v1, localhost:8080)
 ```
 
@@ -156,7 +156,7 @@ user query
 | LLM client | `ReasoningChatOpenAI` (a `ChatOpenAI` subclass that keeps `reasoning_content`) pointed at the local server |
 | Embeddings | `sentence-transformers/all-MiniLM-L6-v2` in-process via `langchain_huggingface` (384d) |
 | Vector DB | Chroma (persisted to `./advanced_memory/`) |
-| Search | DuckDuckGo (`ddgs`) |
+| Search | DuckDuckGo (`ddgs`), Bing HTML fallback when DDG is unreachable |
 | Fetch | `trafilatura` (clean markdown, tables) + `pypdf` for PDFs |
 | Tracing | LangSmith (optional) |
 
@@ -187,6 +187,9 @@ EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
 
 # Search / fetch
 SEARCH_RESULTS_PER_QUERY=5
+SEARCH_ATTEMPTS=2             # retries per DDG backend
+SEARCH_FALLBACK=1             # use Bing when DDG times out (1 = on)
+SEARCH_FALLBACK_COOLDOWN=600  # skip DDG for N seconds after a timeout
 MAX_PAGE_CHARS=5000
 REQUEST_TIMEOUT=15
 FETCH_CACHE_TTL=3600          # URL fetch cache (successes and failures); 0 disables
@@ -272,7 +275,7 @@ tiny-deep-researcher/
 │   ├── tools/
 │   │   ├── __init__.py     # @tool registry, auto-discovery, catalog, init_tools
 │   │   ├── base.py         # original factories + helpers (was tools.py)
-│   │   ├── web_search.py   # web_search tool (DuckDuckGo)
+│   │   ├── web_search.py   # web_search tool (DuckDuckGo, Bing fallback)
 │   │   ├── fetch_page.py   # fetch_page tool (trafilatura)
 │   │   ├── fetch_pages.py  # fetch_pages tool (parallel fetch)
 │   │   ├── code_sandbox.py # run_python tool (opt-in, SANDBOX_ENABLED=1)
