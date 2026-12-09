@@ -13,13 +13,15 @@ old LangGraph research pipeline (`nodes.py` / `graph.py` / `state.py`) has
 been **removed**; HLD.md §1–§13 preserves it as design history.
 
 **Target hardware:** Apple Silicon Mac with ~16 GB unified memory (`mlx_lm.server`),
-or a Linux box with an NVIDIA GPU of 16 GB+ VRAM (`vllm serve`). The agent code
-is backend-agnostic; only the default model and `scripts/serve.sh` differ.
+a Linux box with an NVIDIA GPU of 16 GB+ VRAM (`vllm serve`), or anything that
+runs `llama-server` for a GGUF. The agent code is backend-agnostic; only the
+default model and `scripts/serve.sh` differ.
 
 **Core models (configurable via `.env`):**
 - LLM: `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` served by `mlx_lm.server`
   on Apple Silicon; `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` served by vLLM
-  (4-bit load) on NVIDIA. Chat model only.
+  (4-bit load) on NVIDIA; or a local `Qwen3.5-9B-Q4_K_M.gguf` served by
+  `llama-server`. Chat model only, **reasoning always on**.
 - Embeddings: `sentence-transformers/all-MiniLM-L6-v2` in-process (384d).
 
 ---
@@ -30,7 +32,7 @@ is backend-agnostic; only the default model and `scripts/serve.sh` differ.
 |---|---|
 | Agent loop | Custom tool-calling loop (`agent.py`); no framework |
 | Tool registry | `@tool` decorator + auto-discovery (`research_agent/tools/`) |
-| LLM | `mlx_lm.server` (Apple Silicon) or `vllm serve` (Linux + NVIDIA), both OpenAI-compatible; client is `langchain_openai.ChatOpenAI` |
+| LLM | `mlx_lm.server` (Apple Silicon), `vllm serve` (Linux + NVIDIA) or `llama-server` (GGUF), all OpenAI-compatible; client is `ReasoningChatOpenAI`, a `ChatOpenAI` subclass that keeps `reasoning_content` |
 | Embeddings | `langchain_huggingface.HuggingFaceEmbeddings` (in-process) |
 | Vector DB | Chroma (persisted to `./advanced_memory/`) |
 | Text splitting | `RecursiveCharacterTextSplitter` (chunk=1000, overlap=100) |
@@ -76,7 +78,7 @@ tiny-deep-researcher/
 │
 └── scripts/
     ├── setup.sh            # pip install helper (agent deps + LLM server)
-    └── serve.sh            # Launch mlx_lm.server or vLLM
+    └── serve.sh            # Launch mlx_lm.server, vLLM or llama-server
 ```
 
 ---
@@ -122,11 +124,17 @@ Submodules are auto-imported on package import; no other wiring. Shared
 
 ---
 
-## LLM Server (mlx_lm.server / vLLM)
+## LLM Server (mlx_lm.server / vLLM / llama.cpp)
 
 `bash scripts/setup.sh` installs the agent deps plus the server for this
 machine; `bash scripts/serve.sh` starts it. Both pick the backend the same way
-`config.py` does: `mlx` on macOS arm64, `vllm` elsewhere. `LLM_BACKEND` overrides.
+`config.py` does: `mlx` on macOS arm64, `vllm` elsewhere. `LLM_BACKEND=llamacpp`
+selects `llama-server` for a GGUF.
+
+**Reasoning is always on** (`--reasoning on` for llama.cpp). The thinking trace
+goes to `reasoning_content`, kept separate from `content`; `llm.chat()` prints
+it under `[reasoning]` and never adds it to the message history. Reasoning and
+the answer share `LLM_MAX_TOKENS` (default 4096).
 
 **Apple Silicon (MLX)**
 
@@ -180,7 +188,7 @@ vllm serve "Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash" \
 
 All env-read constants live in `config.py`; edit `.env` directly. Key keys:
 `LLM_BACKEND`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_TIMEOUT`,
-`LLM_MAX_MODEL_LEN`, `EMBED_MODEL`,
+`LLM_MAX_TOKENS`, `LLM_MAX_MODEL_LEN`, `EMBED_MODEL`,
 `SEARCH_RESULTS_PER_QUERY`, `REQUEST_TIMEOUT`, `MAX_PAGE_CHARS`,
 `MAX_AGENT_STEPS`, `RESEARCH_ROUND_LIMIT`, `AUTO_FETCH_TOP_N`,
 `AUTO_FETCH_SKIP_DOMAINS`, `PREFERRED_DOMAINS`, `RETRIEVE_TOP_K`,

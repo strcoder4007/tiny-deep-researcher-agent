@@ -5,7 +5,7 @@ from pathlib import Path
 # Model configuration
 # The agent only speaks the OpenAI-compatible HTTP API, so the backend decides
 # nothing at runtime except the default model and how scripts/serve.sh starts
-# the server.  "mlx" on Apple Silicon, "vllm" on Linux + NVIDIA.
+# the server.  "mlx" on Apple Silicon, "vllm" or "llamacpp" on Linux + NVIDIA.
 def _detect_backend() -> str:
     if platform.system() == "Darwin" and platform.machine() == "arm64":
         return "mlx"
@@ -19,6 +19,12 @@ _DEFAULT_MODELS = {
     # Same weights in BF16 safetensors. vLLM quantizes them to 4-bit at load
     # time (--quantization bitsandbytes) so they fit a 16 GB card.
     "vllm": "Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash",
+    # llama.cpp serves GGUF files directly (vLLM 0.35 has no GGUF loader).
+    # Defaults to the local Q4_K_M download; override with LLM_MODEL (a .gguf
+    # path, or an HF repo id that llama-server can pull with -hf).
+    # llama-server serves the model under this exact string when no --alias is
+    # given, so the agent and scripts/serve.sh agree without extra flags.
+    "llamacpp": str(Path.home() / ".local" / "models" / "Qwen3.5-9B-Q4_K_M.gguf"),
 }
 if LLM_BACKEND not in _DEFAULT_MODELS:
     raise SystemExit(
@@ -29,11 +35,14 @@ LLM_MODEL = os.getenv("LLM_MODEL", _DEFAULT_MODELS[LLM_BACKEND])
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:8080/v1")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "not-needed")
 # Served context window. MLX uses the model's native 262K (no server flag);
-# vLLM is started with --max-model-len, which has to leave room for the KV
-# cache, so the default is smaller there. Used for context tracking and for
-# the compression trigger in the agent loop.
+# vLLM is started with --max-model-len and llama-server with -c, both of which
+# have to leave room for the KV cache, so the default is smaller there. Used
+# for context tracking and for the compression trigger in the agent loop.
 LLM_MAX_MODEL_LEN = int(
-    os.getenv("LLM_MAX_MODEL_LEN", "32768" if LLM_BACKEND == "vllm" else "262144")
+    os.getenv(
+        "LLM_MAX_MODEL_LEN",
+        "32768" if LLM_BACKEND in ("vllm", "llamacpp") else "262144",
+    )
 )
 LLM_NUM_CTX = int(os.getenv("LLM_NUM_CTX", str(LLM_MAX_MODEL_LEN)))
 
@@ -42,15 +51,22 @@ EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 EMBED_CACHE_MAX = int(os.getenv("EMBED_CACHE_MAX", "5000"))
 
 # Execution/limits
-# The server splits reasoning traces into a separate `reasoning` field, so
-# `content` carries the direct answer and these budgets stay modest.
-LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "2048"))
+# Reasoning is always on (see scripts/serve.sh). The server splits the thinking
+# trace into `reasoning_content` and the direct answer/tool call into `content`,
+# but both count against the completion budget — the trace can be hundreds of
+# tokens, so the cap leaves room for thinking plus a full answer.
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "4096"))
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.25"))
 # Dedicated LLM timeout in seconds (separate from HTTP fetch timeout).
 LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "180"))
 
 # Search/fetch settings
 SEARCH_RESULTS_PER_QUERY = int(os.getenv("SEARCH_RESULTS_PER_QUERY", "5"))
+# DuckDuckGo throttles bursts of queries per IP and answers "No results
+# found." instead of an error; one retry after a short pause usually clears it
+# (HLD §13.17). Kept deliberately small: more requests make the throttle worse.
+SEARCH_ATTEMPTS = max(1, int(os.getenv("SEARCH_ATTEMPTS", "2")))
+SEARCH_RETRY_BACKOFF = float(os.getenv("SEARCH_RETRY_BACKOFF", "3"))
 FETCH_CONCURRENCY = int(os.getenv("FETCH_CONCURRENCY", "4"))
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "15"))
 # TTL (seconds) for the in-memory web_search cache; follow-up turns often

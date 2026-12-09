@@ -67,12 +67,41 @@ class ResearchTools:
     text_splitter: RecursiveCharacterTextSplitter
 
 
+class ReasoningChatOpenAI(ChatOpenAI):
+    """ChatOpenAI that preserves the server's reasoning trace.
+
+    langchain_openai deliberately drops non-standard response fields such as
+    ``reasoning_content`` (see its module docstring), yet llama.cpp/vLLM emit a
+    reasoning model's thinking exactly there.  Stashing the deltas in
+    ``additional_kwargs`` lets ``llm.chat()`` display the trace and tell "the
+    whole completion budget went to thinking" apart from a genuinely empty
+    reply.  ``message.content`` is unaffected, so tool-call parsing still works.
+    """
+
+    def _convert_chunk_to_generation_chunk(
+        self, chunk, default_chunk_class, base_generation_info
+    ):
+        generation_chunk = super()._convert_chunk_to_generation_chunk(
+            chunk, default_chunk_class, base_generation_info
+        )
+        if generation_chunk is None:
+            return None
+        choices = chunk.get("choices") or (chunk.get("chunk") or {}).get("choices") or []
+        if not choices:
+            return generation_chunk
+        delta = choices[0].get("delta") or {}
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+        if isinstance(reasoning, str) and reasoning:
+            generation_chunk.message.additional_kwargs["reasoning_content"] = reasoning
+        return generation_chunk
+
+
 def create_llm(
     model: str = config.LLM_MODEL,
     temperature: float = config.LLM_TEMPERATURE,
     max_tokens: int = config.LLM_MAX_TOKENS,
 ) -> BaseChatModel:
-    return ChatOpenAI(
+    return ReasoningChatOpenAI(
         model=model,
         base_url=config.LLM_BASE_URL,
         api_key=config.LLM_API_KEY,
@@ -246,6 +275,34 @@ def _inject_date_filters(query: str, since_days: int = 0, date_from: Optional[st
     return f"{query} {' '.join(tokens)}"
 
 
+# ddgs' "lite" backend returns relative redirect paths ("/go/v1/<token>")
+# instead of absolute URLs, and "auto" sometimes selects it. Those URLs are
+# unfetchable (fetch_url only accepts http/https), so "html" is tried first;
+# "lite" stays as a last resort because its titles/snippets are still useful.
+_DDG_BACKENDS = ("html", "auto", "lite")
+
+
+def _ddg_text(
+    search: DDGS, query: str, max_results: int, timelimit: Optional[str]
+) -> List[Dict[str, Any]]:
+    kwargs: Dict[str, Any] = {"safesearch": "off", "max_results": max_results}
+    if timelimit:
+        kwargs["timelimit"] = timelimit
+    last_exc: Optional[Exception] = None
+    for backend in _DDG_BACKENDS:
+        for attempt in range(config.SEARCH_ATTEMPTS):
+            try:
+                return list(search.text(query, backend=backend, **kwargs))
+            except Exception as exc:  # noqa: BLE001 - retry, then next backend
+                last_exc = exc
+                if attempt + 1 < config.SEARCH_ATTEMPTS:
+                    # DDG throttles per IP and reports it as "No results
+                    # found."; a short pause before the retry usually clears it.
+                    time.sleep(config.SEARCH_RETRY_BACKOFF * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
 @traceable(run_type="tool", name="DuckDuckGo Search")
 def run_ddg_search(
     query: str,
@@ -266,22 +323,15 @@ def run_ddg_search(
         date_to=date_to,
     )
     search = _get_ddg_session()
-    if effective_limit:
-        results = list(
-            search.text(
-                search_query,
-                safesearch="off",
-                timelimit=effective_limit,
-                max_results=max_results,
-            )
-        )
-    else:
-        results = list(search.text(search_query, safesearch="off", max_results=max_results))
+    results = _ddg_text(search, search_query, max_results, effective_limit)
     cleaned = []
     for item in results:
-        url = item.get("href") or item.get("url")
-        if not url:
-            continue
+        url = str(item.get("href") or item.get("url") or "")
+        # A relative/redirect link cannot be fetched. Keep the result for its
+        # title and snippet, but blank the URL so auto-fetch skips it instead
+        # of burning a slot on a guaranteed failure.
+        if not url.lower().startswith(("http://", "https://")):
+            url = ""
         cleaned.append(
             {
                 "url": url,

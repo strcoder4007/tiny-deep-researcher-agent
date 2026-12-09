@@ -92,21 +92,23 @@ Unlike the original sub-agent design, there are **no** `Annotated[..., operator.
 
 ## 4. Component Design
 
-### 4.1 LLM: OpenAI-compatible server (mlx_lm.server)
+### 4.1 LLM: OpenAI-compatible server (mlx_lm.server / vLLM / llama.cpp)
 
 | Property | Value |
 |---|---|
-| Client | `langchain_openai.ChatOpenAI` (OpenAI-compatible) |
-| Server | `mlx_lm.server` on Apple Silicon, `vllm serve` on Linux + NVIDIA (both OpenAI-compatible) |
-| Model | `.env`: `LLM_MODEL`, default per backend — `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX) or `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` (vLLM, 4-bit load) |
-| Backend | `.env`: `LLM_BACKEND` (`mlx` \| `vllm`), auto-detected from the platform |
+| Client | `ReasoningChatOpenAI`, a `langchain_openai.ChatOpenAI` subclass that keeps the non-standard `reasoning_content` deltas |
+| Server | `mlx_lm.server` on Apple Silicon, `vllm serve` on Linux + NVIDIA, `llama-server` for GGUF (all OpenAI-compatible) |
+| Model | `.env`: `LLM_MODEL`, default per backend — `Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit` (MLX), `Jackrong/Qwen3.5-9B-DeepSeek-V4-Flash` (vLLM, 4-bit load), or the local `Qwen3.5-9B-Q4_K_M.gguf` (llama.cpp) |
+| Backend | `.env`: `LLM_BACKEND` (`mlx` \| `vllm` \| `llamacpp`), auto-detected from the platform |
 | Base URL | `.env`: `LLM_BASE_URL` (default `http://localhost:8080/v1`) |
-| Context window | MLX: native 262K from the model `config.json`. vLLM: `LLM_MAX_MODEL_LEN` (default 32768), which also sets `LLM_NUM_CTX` |
+| Context window | MLX: native 262K from the model `config.json`. vLLM: `LLM_MAX_MODEL_LEN` (default 32768). llama.cpp: `-c LLM_MAX_MODEL_LEN` (default 32768). Both feed `LLM_NUM_CTX` |
+| Reasoning | **Always on.** The server puts the thinking trace in `reasoning_content` and the answer/tool call in `content`; `llm.chat()` prints the trace in dim text and keeps it out of the message history |
+| Max tokens | `LLM_MAX_TOKENS` (default 4096) caps reasoning **plus** answer; a trace alone can be hundreds of tokens |
 | Embeddings | Local in-process `langchain_huggingface.HuggingFaceEmbeddings` (`.env`: `EMBED_MODEL`, default `sentence-transformers/all-MiniLM-L6-v2`) — CPU or CUDA, no change needed |
 | Streaming | `llm.chat()` uses `ChatOpenAI.stream()` for real-time token output |
 | Caching | `CachingEmbeddings` wrapper avoids redundant embedding computation |
 
-`create_llm()` in `tools/base.py` instantiates `ChatOpenAI` against `LLM_BASE_URL` with `max_retries=2`. Embeddings are cached in-process via `CachingEmbeddings`. The agent code is backend-agnostic: the backend only decides the default model and how `scripts/serve.sh` starts the server.
+`create_llm()` in `tools/base.py` instantiates `ReasoningChatOpenAI` against `LLM_BASE_URL` with `max_retries=2`. `ChatOpenAI` deliberately drops non-standard provider fields, so the subclass re-attaches `reasoning_content` to `additional_kwargs`; `llm.chat()` accumulates and displays it and records it in `info["reasoning"]`. `message.content` is untouched, so tool-call parsing is unaffected. Embeddings are cached in-process via `CachingEmbeddings`. The agent code is backend-agnostic: the backend only decides the default model and how `scripts/serve.sh` starts the server.
 
 ### 4.2 Search: DuckDuckGo (`ddgs`)
 
@@ -190,11 +192,13 @@ User query
 
 ---
 
-## 7. LLM Server Integration (mlx_lm.server / vLLM)
+## 7. LLM Server Integration (mlx_lm.server / vLLM / llama.cpp)
 
-Both backends speak the OpenAI `/v1` protocol, so the agent is unchanged.
+All three backends speak the OpenAI `/v1` protocol, so the agent is unchanged.
 `config.py` picks the backend and its default model; `scripts/serve.sh` starts
-the matching server. `LLM_BACKEND=mlx|vllm` overrides the detection.
+the matching server. `LLM_BACKEND=mlx|vllm|llamacpp` overrides the detection.
+`serve.sh` sources `.env` with the same `python-dotenv` parser the agent uses, so
+the server and client cannot disagree about the model.
 
 ### Apple Silicon — `mlx_lm.server`
 
@@ -243,6 +247,34 @@ bash scripts/serve.sh     # vllm serve <BF16 repo> --quantization bitsandbytes -
 > installs it together with vLLM. It works on every NVIDIA generation from Volta
 > up, unlike FP8 (Ada/Hopper only).
 
+### llama.cpp — `llama-server` (GGUF)
+
+```bash
+bash scripts/serve.sh     # llama-server -m <gguf> -c 32768 -ngl 99 --reasoning on
+```
+
+Used when the weights exist only as GGUF (vLLM 0.35 cannot load GGUF) or when
+the single-binary server is preferred.
+
+| Requirement | Value |
+|---|---|
+| OS | Linux or macOS |
+| Binary | `llama-server` on `PATH`, or an extracted release under `$LLAMACPP_HOME` (default `~/.local/llama.cpp/llama-*/`) |
+| Model | `LLM_MODEL`: a `.gguf` path (default `~/.local/models/Qwen3.5-9B-Q4_K_M.gguf`) or an HF repo id pulled with `-hf` |
+| Context | `-c LLM_MAX_MODEL_LEN` (default 32768); also feeds `LLM_NUM_CTX` |
+| GPU | `-ngl LLAMACPP_GPU_LAYERS` (default 99 = all layers) |
+
+> **Reasoning is always on.** `serve.sh` passes `--reasoning on`. llama.cpp
+> writes the thinking trace to `reasoning_content` and the answer/tool call to
+> `content`, so the agent's tool-call parsing is unaffected. `ChatOpenAI` drops
+> `reasoning_content`, which is why `create_llm()` uses `ReasoningChatOpenAI` to
+> re-attach it for display. Reasoning tokens share `LLM_MAX_TOKENS` with the
+> answer, so the cap is 4096 rather than 2048.
+
+> **CUDA builds:** prebuilt releases need their bundled `libcudart`/`libcublas`.
+> `serve.sh` adds the binary's directory and `${LLAMACPP_HOME}/cudart-*` to
+> `LD_LIBRARY_PATH` before exec.
+
 ### Memory Budget (Mac Unified Memory, 4-bit KV cache, approximate)
 
 | Component | 64K ctx | 256K ctx |
@@ -270,12 +302,14 @@ All values read from env vars with sensible defaults. Key settings:
 
 ```bash
 # Models
+LLM_BACKEND=mlx                # mlx | vllm | llamacpp; auto-detected
 LLM_MODEL=Jackrong/MLX-Qwen3.5-9B-DeepSeek-V4-Flash-4bit
 LLM_BASE_URL=http://localhost:8080/v1
 LLM_API_KEY=not-needed
 LLM_TEMPERATURE=0.25
-LLM_MAX_TOKENS=2048
+LLM_MAX_TOKENS=4096            # reasoning trace + answer share this budget
 LLM_TIMEOUT=180
+LLM_MAX_MODEL_LEN=32768        # vLLM --max-model-len / llama.cpp -c
 
 # Embeddings (local in-process)
 EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
@@ -341,8 +375,8 @@ tiny-deep-researcher/
 │       └── finalize.py     # final_answer tool + sentinel
 │
 └── scripts/
-    ├── setup.sh            # pip install + mlx_lm setup
-    └── serve.sh            # Launch mlx_lm.server
+    ├── setup.sh            # pip install + LLM server setup
+    └── serve.sh            # Launch mlx_lm.server / vLLM / llama-server
 ```
 
 > Note: the removed LangGraph pipeline (`nodes.py` / `graph.py` / `state.py`) is no longer in the repo; §1–§13 describe it as design history.
@@ -351,7 +385,9 @@ tiny-deep-researcher/
 
 ## 10. Streaming & Observability
 
-`llm.chat()` streams the final answer live (suppressed for structured output).
+`llm.chat()` streams the final answer live (suppressed for structured output)
+and prints the model's reasoning trace in dim text under `[reasoning]`
+(reasoning is always on; the trace is never added to the message history).
 `agent.run()` logs per-step tool lines, a `memtrack` footer and a run summary,
 and mirrors everything to `logs/run_<sha1(query)[:10]>.log`.
 
@@ -539,7 +575,7 @@ user query
                     │
                     ▼
    DuckDuckGo (ddgs) · trafilatura · Chroma (./advanced_memory/)
-   LLM: mlx_lm.server OpenAI /v1 at LLM_BASE_URL
+   LLM: OpenAI /v1 at LLM_BASE_URL (mlx_lm.server / vLLM / llama.cpp)
 ```
 
 ### 14.1 Layout
@@ -572,8 +608,12 @@ tool calls in a single turn are executed in parallel via `ThreadPoolExecutor`.
 1. `messages = [system(catalog), user(query)]`.
 2. For `step` in `1..MAX_AGENT_STEPS` (default 6):
    - `text, calls, info = llm.chat(messages, llm)`.
+   - Reasoning is always on: `llm.chat()` accumulates `reasoning_content`,
+     prints it in dim text, and exposes it as `info["reasoning"]`. Only
+     `content` enters the message history.
    - Empty output → append the nudge (`config.AGENT_NUDGE`) and retry once
-     (the §13.16 pattern); still empty → stop with an error.
+     (the §13.16 pattern); still empty → stop with an error. If the trace
+     consumed the whole completion budget, `llm.chat()` says so explicitly.
    - No tool calls → `text` is the final answer; stop.
    - Tool calls → execute ALL calls in parallel via `ThreadPoolExecutor`.
      `TypeError` (bad args) and other exceptions are caught and fed back to
@@ -617,7 +657,7 @@ flowchart LR
     base --> ddg[("DuckDuckGo (ddgs)")]
     base --> web[("Web pages (urllib + trafilatura)")]
     base --> hf[("MiniLM embeddings, in-process")]
-    llm --> srv[("LLM server :8080 — mlx_lm.server or vLLM")]
+    llm --> srv[("LLM server :8080 — mlx_lm.server, vLLM or llama.cpp")]
     mem --> chroma[("./advanced_memory (Chroma)")]
 ```
 

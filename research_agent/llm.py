@@ -20,6 +20,7 @@ Any other reply is treated as the final answer.
 """
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -99,16 +100,92 @@ def _parse_tool_calls(text: str) -> Optional[List[Dict[str, Any]]]:
     """
     parsed = _extract_json_object(text)
     if isinstance(parsed, dict) and isinstance(parsed.get("tool"), str):
-        args = parsed.get("args")
-        return [{"tool": parsed["tool"], "args": args if isinstance(args, dict) else {}}]
+        return [_tool_call(parsed)]
     if isinstance(parsed, list):
         calls: List[Dict[str, Any]] = []
         for item in parsed:
             if isinstance(item, dict) and isinstance(item.get("tool"), str):
-                args = item.get("args")
-                calls.append({"tool": item["tool"], "args": args if isinstance(args, dict) else {}})
+                calls.append(_tool_call(item))
         return calls if calls else None
     return None
+
+
+def _tool_call(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalise one parsed tool call, tolerating a flattened args shape.
+
+    The prompt asks for ``{"tool": name, "args": {...}}``, but models sometimes
+    emit ``{"tool": name, "query": ...}`` with the arguments spread at the top
+    level (seen with reasoning enabled). Reading only ``args`` would pass an
+    empty dict and every such call would fail on a missing parameter, so any
+    extra keys are folded into the args.
+    """
+    args = item.get("args")
+    flat = {
+        key: value
+        for key, value in item.items()
+        if key not in ("tool", "args", "name")
+    }
+    if isinstance(args, dict):
+        merged = {**flat, **args}
+    else:
+        merged = flat
+    return {"tool": item["tool"], "args": merged}
+
+
+def _iter_json_objects(text: str):
+    """Yield every balanced ``{...}`` span in ``text`` that parses as a dict.
+
+    Unlike ``_extract_json_object`` (first object only), this walks all
+    candidates so a JSON block appended after prose can still be found.
+    """
+    start = text.find("{")
+    while start != -1:
+        depth = 0
+        in_str = False
+        esc = False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        parsed = json.loads(text[start : i + 1])
+                    except Exception:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        yield parsed
+                    break
+        start = text.find("{", start + 1)
+
+
+def extract_final_answer(text: str) -> Optional[str]:
+    """Return the model's explicit ``{"final_answer": "..."}`` payload, if any.
+
+    Weaker models often write the answer as prose and then repeat it inside a
+    fenced JSON block (or emit only that block). Taking the JSON payload keeps
+    the returned answer clean instead of duplicating it. Returns None when the
+    text carries no such payload, so callers fall back to the raw text.
+    """
+    if not text or "final_answer" not in text:
+        return None
+    found: Optional[str] = None
+    for obj in _iter_json_objects(text):
+        value = obj.get("final_answer")
+        if isinstance(value, str) and value.strip():
+            found = value.strip()
+    return found
 
 
 def chat(
@@ -124,7 +201,7 @@ def chat(
     started = time.perf_counter()
     first_token_time: Optional[float] = None
     chunks: List[str] = []
-    last_chunk: Any = None
+    reasoning_chunks: List[str] = []
     token_usage: Dict[str, Any] = {}
     _buffer: List[str] = []
     _streaming = False
@@ -146,10 +223,13 @@ def chat(
             fallback_usage = (getattr(chunk, "response_metadata", None) or {}).get("token_usage")
             if fallback_usage:
                 token_usage = fallback_usage
+        extra = getattr(chunk, "additional_kwargs", None) or {}
+        reasoning_delta = extra.get("reasoning_content") or extra.get("reasoning")
+        if reasoning_delta:
+            reasoning_chunks.append(str(reasoning_delta))
         content = getattr(chunk, "content", "")
         if content:
             chunks.append(str(content))
-            last_chunk = chunk
             # Heuristic: decide from the accumulated buffer whether this
             # turn is structured (JSON tool call / fence) or plain text.
             # Only plain text is streamed live; structured output never is.
@@ -179,7 +259,7 @@ def chat(
         print(logutil.C.RESET)
         print()
 
-    response = last_chunk if last_chunk is not None else chunks[-1] if chunks else ""
+    reasoning = "".join(reasoning_chunks).strip()
     total_tokens = token_usage.get("total_tokens", 0)
     prompt_tokens = token_usage.get("prompt_tokens", 0)
     estimated = False
@@ -191,7 +271,14 @@ def chat(
             count_tokens(None, str(getattr(m, "content", m))) for m in messages
         )
         total_tokens = prompt_tokens + count_tokens(None, text)
-    info = {"elapsed": elapsed, "tokens": total_tokens, "prompt_tokens": prompt_tokens, "ttft": ttft, "streamed": streamed}
+    info = {
+        "elapsed": elapsed,
+        "tokens": total_tokens,
+        "prompt_tokens": prompt_tokens,
+        "ttft": ttft,
+        "streamed": streamed,
+        "reasoning": reasoning,
+    }
 
     logutil._print(
         logutil.stage("llm")
@@ -201,9 +288,12 @@ def chat(
         + (logutil.dim(" (estimated)") if estimated else "")
     )
 
-    reasoning = getattr(response, "additional_kwargs", {}).get("reasoning", "")
     if reasoning:
         logutil._print(logutil.dim(f"  [reasoning]\n{reasoning}"))
+        if not text:
+            logutil._print(
+                logutil.dim("  (reasoning used the whole output budget)")
+            )
 
     calls = _parse_tool_calls(text)
     return text, calls if calls else [], info

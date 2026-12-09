@@ -386,7 +386,11 @@ def run(
             total_time += llm_time
             total_tokens += info["tokens"]
             total_prompt_tokens += info["prompt_tokens"]
-            answer = text if not calls else _strip_tool_call(text)
+            # The model may repeat its prose answer inside a
+            # {"final_answer": ...} block; prefer that payload when present.
+            answer = llm.extract_final_answer(text) or (
+                text if not calls else _strip_tool_call(text)
+            )
             answer_streamed = bool(info.get("streamed"))
             steps.append({"step": step, "tool": None, "answer": answer})
             if verbose:
@@ -432,10 +436,12 @@ def run(
             info = nudge_info
 
         if not calls:
-            # No tool call: treat the text as the final answer.
-            answer = text
+            # No tool call: treat the text as the final answer. If the model
+            # also emitted a {"final_answer": ...} block, prefer that payload
+            # so the answer is not duplicated by the surrounding prose.
+            answer = llm.extract_final_answer(text) or text
             answer_streamed = bool(info.get("streamed"))
-            steps.append({"step": step, "tool": None, "answer": text})
+            steps.append({"step": step, "tool": None, "answer": answer})
             if verbose:
                 preview = "(streamed above)" if answer_streamed else text
                 logutil._print(logutil.tool_step(step, "final(text)", preview))
