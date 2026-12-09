@@ -51,6 +51,22 @@ bash scripts/serve.sh
 `mlx` on macOS arm64, `llamacpp` everywhere else. Override with
 `LLM_BACKEND=mlx|llamacpp`.
 
+### Environment
+
+`.venv` is the only Python environment. `setup.sh` creates it on the first run
+(if missing) and installs the agent dependencies there; the LLM server is a
+separate binary (`mlx_lm.server` or `llama-server`), so there is no server env
+and no `.venv-vllm`.
+
+```bash
+# call the venv interpreter directly
+.venv/bin/python -m research_agent
+
+# or activate it once per shell
+source .venv/bin/activate
+python -m research_agent
+```
+
 What each server runs:
 
 | Backend | Model | Notes |
@@ -66,7 +82,7 @@ What each server runs:
 
 ```bash
 # Interactive REPL (type or pick a query); per-step tool calls are printed
-python -m research_agent
+.venv/bin/python -m research_agent
 ```
 
 Reasoning is always on. The server streams the model's thinking separately from
