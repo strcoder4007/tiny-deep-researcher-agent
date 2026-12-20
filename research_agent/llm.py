@@ -176,17 +176,28 @@ def _hybrid_fragment_call(text: str) -> Optional[List[Dict[str, Any]]]:
     return [_tool_call({"tool": m.group(1), "args": {m.group(2): val}})]
 
 
+_TRAILING_XML_CLOSERS_RE = re.compile(
+    r"(?:\s*</(?:parameter|function|tool_call|invoke)>)+\s*$", re.IGNORECASE
+)
+
+
+def _strip_trailing_xml_closers(text: str) -> str:
+    """Drop stray XML closing tags a hybrid model appends after JSON."""
+    return _TRAILING_XML_CLOSERS_RE.sub("", (text or "").strip()).strip()
+
+
 def _parse_xml_tool_calls(text: str) -> List[Dict[str, Any]]:
     calls: List[Dict[str, Any]] = []
     for tag in _TOOL_CALL_TAG_RE.finditer(text):
-        inner = tag.group(1)
-        fm = _FUNCTION_RE.search(inner)
+        raw_inner = tag.group(1)
+        fm = _FUNCTION_RE.search(raw_inner)
         if fm:
             name = fm.group(1)
             args = {k: _coerce_param(v) for k, v in _PARAM_RE.findall(fm.group(2))}
             if name in TOOL_REGISTRY:
                 calls.append(_tool_call({"tool": name, "args": args}))
             continue
+        inner = _strip_trailing_xml_closers(raw_inner)
         sub = _calls_from_parsed(_extract_json_object(inner))
         if sub:
             calls.extend(sub)
@@ -194,6 +205,10 @@ def _parse_xml_tool_calls(text: str) -> List[Dict[str, Any]]:
         hybrid = _hybrid_fragment_call(inner)
         if hybrid:
             calls.extend(hybrid)
+            continue
+        salvaged = _salvage_tool_call(inner)
+        if salvaged:
+            calls.extend(salvaged)
     return calls
 
 
@@ -238,6 +253,7 @@ def _salvage_tool_call(text: str) -> Optional[List[Dict[str, Any]]]:
     the content's closing quote, modulo braces/fence): a mid-string
     truncation returns None so the caller's chunked retry still engages.
     """
+    text = _strip_trailing_xml_closers(text)
     tm = re.search(r'"tool"\s*:\s*"([\w.\-]+)"', text)
     fm = None if tm else re.search(r"<function=([\w.\-]+)>", text)
     if not tm and not fm:

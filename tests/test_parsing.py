@@ -205,6 +205,35 @@ def test_salvage_unescaped_quotes_and_missing_brace():
     assert calls[0]["args"]["content"] == '<html>\n<meta charset="UTF-8">\n</html>'
 
 
+def test_parse_xml_tagged_json_missing_outer_brace_and_stray_closers():
+    # Exact shape from the snake.html run: prose, <tool_call> wrapping a JSON
+    # payload missing its outer closing brace, then </parameter></function>.
+    text = (
+        "I have the full picture. I'll rewrite it.\n\n"
+        '<tool_call>\n{"tool": "write_file", "args": {"path": "snake.html", '
+        '"content": "<!DOCTYPE html>\\n</html>", "limit": 100000}\n'
+        "</parameter>\n</function>\n</tool_call>"
+    )
+    calls = _parse_tool_calls(text)
+    assert calls is not None
+    assert calls[0]["tool"] == "write_file"
+    assert calls[0]["args"]["path"] == "snake.html"
+    assert calls[0]["args"]["content"] == "<!DOCTYPE html>\n</html>"
+    assert calls[0]["args"]["limit"] == 100000
+
+
+def test_salvage_xml_tagged_unescaped_quotes():
+    text = (
+        '<tool_call>\n{"tool": "write_file", "args": {"path": "s.html", '
+        '"content": "<html>\\n<meta charset="UTF-8">\\n</html>"}\n'
+        "</parameter>\n</function>\n</tool_call>"
+    )
+    calls = _parse_tool_calls(text)
+    assert calls is not None
+    assert calls[0]["tool"] == "write_file"
+    assert calls[0]["args"]["content"] == '<html>\n<meta charset="UTF-8">\n</html>'
+
+
 def test_salvage_refuses_mid_string_truncation():
     text = (
         '{"tool": "write_file", "args": {"path": "s.html", '
