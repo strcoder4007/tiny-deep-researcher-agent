@@ -402,6 +402,41 @@ def _cap_initial_searches(
     return kept
 
 
+def _is_error_result(result: Any) -> bool:
+    """True when a tool result is a failure.
+
+    Handles both the conventional ``{"error": ...}`` dict and a list result
+    whose every item is an error (a batch search where all queries failed).
+    """
+    if isinstance(result, dict):
+        return "error" in result
+    if isinstance(result, list):
+        return not result or all(
+            isinstance(item, dict) and "error" in item for item in result
+        )
+    return False
+
+
+def _search_result_groups(name: str, result: Any) -> List[List[Dict[str, Any]]]:
+    """Split a search tool result into per-query lists for auto-fetch.
+
+    ``web_search_batch`` flattens results from several queries into one list
+    tagged with ``query``; grouping keeps the top-N slice per query instead
+    of spending the whole fetch budget on the first query.
+    """
+    if not isinstance(result, list):
+        return []
+    if name == "web_search":
+        return [result]
+    if name == "web_search_batch":
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for item in result:
+            if isinstance(item, dict):
+                groups.setdefault(str(item.get("query") or ""), []).append(item)
+        return list(groups.values())
+    return []
+
+
 def _with_highlight_fallback(
     url: str, result: Any, highlights: Dict[str, str]
 ) -> Any:
@@ -553,6 +588,8 @@ def run(
             answer = llm.extract_final_answer(text) or (
                 text if not calls else _strip_tool_call(text)
             )
+            if not answer.strip():
+                errors.append(f"step {step}: finalize step produced no answer")
             answer_streamed = bool(info.get("streamed"))
             steps.append({"step": step, "tool": None, "answer": answer})
             if verbose:
@@ -706,8 +743,7 @@ def run(
 
         # A round with real content counts toward the research budget.
         if any(
-            name in RESEARCH_TOOLS
-            and not (isinstance(result, dict) and "error" in result)
+            name in RESEARCH_TOOLS and not _is_error_result(result)
             for name, result, _, _ in executed
         ):
             research_rounds += 1
@@ -717,35 +753,20 @@ def run(
         # instead of burning steps until MAX_AGENT_STEPS.
         # Also trigger if every auto-fetch result errored (fetch failures
         # indicate the sources are unusable and more rounds won't help).
+        # Evaluated after the auto-fetch waves below so fetch errors count.
         all_tool_errors = all(
-            isinstance(result, dict) and "error" in result
-            for _, result, _, _ in executed
+            _is_error_result(result) for _, result, _, _ in executed
         )
-        all_fetch_errors = (
-            auto_urls
-            and all(
-                isinstance(res, dict) and "error" in res
-                for _, res in auto_results
-            )
-            if auto_results
-            else False
-        )
-        if all_tool_errors or all_fetch_errors:
-            consecutive_error_steps += 1
-        else:
-            consecutive_error_steps = 0
-        if consecutive_error_steps >= 2:
-            errors.append(f"step {step}: stopped: model repeatedly produced invalid tool calls or all fetches failed")
-            logutil._print(logutil.error("stopped: model repeatedly produced invalid tool calls or all fetches failed"))
-            break
 
         # Auto-fetch: pull the top URLs from any web_search results in
         # parallel, without another model round-trip (fast research path).
-        fetched_urls = {
-            str(call["args"].get("url", ""))
-            for call in calls
-            if call["tool"] == "fetch_page"
-        }
+        fetched_urls: set = set()
+        for call in calls:
+            if call["tool"] == "fetch_page":
+                fetched_urls.add(str(call["args"].get("url", "")))
+            elif call["tool"] == "fetch_pages":
+                for u in call["args"].get("urls") or []:
+                    fetched_urls.add(str(u))
         from urllib.parse import urlparse
 
         def _skipped(url: str) -> bool:
@@ -755,45 +776,44 @@ def run(
             ) or domain in failed_domains
 
         for call, (name, result, _, _) in zip(calls, executed):
-            if name != "web_search" or not isinstance(result, list):
-                continue
-            top = [i for i in result[: config.AUTO_FETCH_TOP_N] if isinstance(i, dict) and i.get("url")]
-            if not top:
-                continue
-            # Quality gate: if most top hits are skip-domains (YouTube,
-            # social, …), this search has no fetchable content — skip it.
-            if sum(1 for i in top if _skipped(i["url"])) > len(top) / 2:
-                if verbose:
-                    logutil._print(logutil.dim("  auto-fetch skipped (low-quality results)"))
-                continue
-            for item in top:
-                url = item["url"]
-                if _skipped(url):
+            for group in _search_result_groups(name, result):
+                top = [i for i in group[: config.AUTO_FETCH_TOP_N] if isinstance(i, dict) and i.get("url")]
+                if not top:
                     continue
-                if (
-                    url not in fetched_urls
-                    and url not in auto_urls
-                ):
-                    auto_urls.append(url)
-                    auto_highlights.setdefault(
-                        url, str(item.get("highlights") or "")
-                    )
-            # Reserve pool for the adaptive second wave: candidates beyond
-            # this wave's top-N slice (wave 1 takes auto_urls above).
-            for item in result[config.AUTO_FETCH_TOP_N :]:
-                if not (isinstance(item, dict) and item.get("url")):
+                # Quality gate: if most top hits are skip-domains (YouTube,
+                # social, …), this search has no fetchable content — skip it.
+                if sum(1 for i in top if _skipped(i["url"])) > len(top) / 2:
+                    if verbose:
+                        logutil._print(logutil.dim("  auto-fetch skipped (low-quality results)"))
                     continue
-                url = item["url"]
-                if (
-                    not _skipped(url)
-                    and url not in fetched_urls
-                    and url not in auto_urls
-                    and url not in wave2_pool
-                ):
-                    wave2_pool.append(url)
-                    auto_highlights.setdefault(
-                        url, str(item.get("highlights") or "")
-                    )
+                for item in top:
+                    url = item["url"]
+                    if _skipped(url):
+                        continue
+                    if (
+                        url not in fetched_urls
+                        and url not in auto_urls
+                    ):
+                        auto_urls.append(url)
+                        auto_highlights.setdefault(
+                            url, str(item.get("highlights") or "")
+                        )
+                # Reserve pool for the adaptive second wave: candidates beyond
+                # this wave's top-N slice (wave 1 takes auto_urls above).
+                for item in group[config.AUTO_FETCH_TOP_N :]:
+                    if not (isinstance(item, dict) and item.get("url")):
+                        continue
+                    url = item["url"]
+                    if (
+                        not _skipped(url)
+                        and url not in fetched_urls
+                        and url not in auto_urls
+                        and url not in wave2_pool
+                    ):
+                        wave2_pool.append(url)
+                        auto_highlights.setdefault(
+                            url, str(item.get("highlights") or "")
+                        )
         # Fetch order: sources that fit the topic, then the generic preferred
         # list, then everything else.
         def _rank(url: str) -> int:
@@ -930,6 +950,18 @@ def run(
                         fetch_time += time.perf_counter() - wave_start
                         wave_executor.shutdown(wait=False, cancel_futures=True)
 
+        all_fetch_errors = bool(auto_results) and all(
+            _is_error_result(res) for _, res in auto_results
+        )
+        if all_tool_errors or all_fetch_errors:
+            consecutive_error_steps += 1
+        else:
+            consecutive_error_steps = 0
+        if consecutive_error_steps >= 2:
+            errors.append(f"step {step}: stopped: model repeatedly produced invalid tool calls or all fetches failed")
+            logutil._print(logutil.error("stopped: model repeatedly produced invalid tool calls or all fetches failed"))
+            break
+
         step_elapsed = time.perf_counter() - step_started
         total_tool_time += tool_time
         total_fetch_time += fetch_time
@@ -1062,7 +1094,9 @@ def run(
     # M1: Auto-remember research results — write a dated summary
     # of the final answer to Chroma so follow-up turns start from
     # memory instead of zero.
-    if answer and any(s.get("tool") == "web_search" for s in steps):
+    if answer and any(
+        s.get("tool") in ("web_search", "web_search_batch") for s in steps
+    ):
         try:
             memory.add_to_memory(
                 tools,

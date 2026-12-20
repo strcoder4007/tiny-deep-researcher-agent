@@ -89,6 +89,27 @@ def test_you_text_maps_results(monkeypatch):
     assert results[0]["published_at"].startswith("2026-12-01")
 
 
+def test_web_search_batch_empty_queries():
+    from research_agent.tools.web_search import web_search_batch
+
+    result = web_search_batch([])
+    assert result and "error" in result[0]
+
+
+def test_web_search_batch_marks_failures(monkeypatch):
+    from research_agent.tools import web_search
+
+    monkeypatch.setattr(config, "FETCH_CONCURRENCY", 1)
+    monkeypatch.setattr(
+        web_search,
+        "_search_cached",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    result = web_search.web_search_batch(["a", "b"])
+    assert len(result) == 2
+    assert all("error" in item for item in result)
+
+
 def test_rank_prefers_preferred_domain(monkeypatch):
     monkeypatch.setattr(config, "PREFERRED_DOMAINS", ["python.org"])
     ranked = base.rank_results(

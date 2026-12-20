@@ -38,6 +38,30 @@ def test_collect_sources_from_steps():
     ]
 
 
+def test_collect_sources_from_batch_and_fetch_pages():
+    steps = [
+        {
+            "tool": "web_search_batch",
+            "result": [
+                {"url": "https://a.com/1", "title": "A", "query": "q1"},
+                {"url": "https://b.com/2", "title": "B", "query": "q2"},
+            ],
+        },
+        {
+            "tool": "fetch_pages",
+            "result": [
+                {"url": "https://c.com/3", "title": "C", "text": "..."},
+            ],
+        },
+    ]
+    sources = citations.collect_sources(steps)
+    assert [s["url"] for s in sources] == [
+        "https://a.com/1",
+        "https://b.com/2",
+        "https://c.com/3",
+    ]
+
+
 def test_build_references_prefers_cited_urls():
     sources = [{"url": "https://example.com/a", "title": "Example A"}]
     block, refs = citations.build_references(

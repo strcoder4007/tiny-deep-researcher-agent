@@ -104,12 +104,17 @@ def collect_sources(steps: Iterable[Dict[str, Any]]) -> List[Dict[str, str]]:
     for step in steps:
         tool = step.get("tool")
         result = step.get("result")
-        if tool == "web_search" and isinstance(result, list):
+        if tool in ("web_search", "web_search_batch") and isinstance(result, list):
             for item in result:
                 if isinstance(item, dict):
                     add(item.get("url"), item.get("title"))
-        elif tool in ("fetch_page", "fetch_pages") and isinstance(result, dict):
-            add(result.get("url"), result.get("title"))
+        elif tool in ("fetch_page", "fetch_pages"):
+            if isinstance(result, dict):
+                add(result.get("url"), result.get("title"))
+            elif isinstance(result, list):
+                for item in result:
+                    if isinstance(item, dict):
+                        add(item.get("url"), item.get("title"))
     return sources
 
 

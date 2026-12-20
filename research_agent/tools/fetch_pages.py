@@ -14,9 +14,12 @@ def fetch_pages(
     max_workers: int = config.FETCH_CONCURRENCY,
 ) -> List[Dict[str, str]]:
     """Fetch multiple web pages concurrently and return their content."""
+    if not urls:
+        return []
     results: List[Dict[str, str]] = []
+    workers = max(1, min(int(max_workers or 1), config.FETCH_CONCURRENCY))
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {executor.submit(fetch_page, url): url for url in urls}
         for future in futures:
             try:

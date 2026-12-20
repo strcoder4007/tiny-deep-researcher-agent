@@ -86,6 +86,8 @@ def web_search(query: str, max_results: int = config.SEARCH_RESULTS_PER_QUERY, s
 @tool
 def web_search_batch(queries: List[str], max_results: int = config.SEARCH_RESULTS_PER_QUERY, since_days: int = 0, time_limit: Optional[str] = None) -> List[Dict[str, str]]:
     """Run multiple web searches in parallel and return all results."""
+    if not queries:
+        return [{"url": "", "error": "no queries provided"}]
     results: List[Dict[str, str]] = []
 
     def _search(q: str) -> List[Dict[str, str]]:
@@ -95,13 +97,20 @@ def web_search_batch(queries: List[str], max_results: int = config.SEARCH_RESULT
             q_since, q_limit = _detect_time_sensitive(q)
         return [{**r, "query": q} for r in _search_cached(q, max_results, q_since, q_limit)]
 
-    with ThreadPoolExecutor(max_workers=min(len(queries), config.FETCH_CONCURRENCY)) as executor:
+    workers = max(1, min(len(queries), config.FETCH_CONCURRENCY))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {executor.submit(_search, q): q for q in queries}
         for future in futures:
             try:
                 results.extend(future.result())
             except Exception:
                 q = futures[future]
-                results.append({"url": "", "title": "", "snippet": f"search failed for: {q}", "query": q})
+                results.append({
+                    "url": "",
+                    "title": "",
+                    "snippet": "",
+                    "query": q,
+                    "error": f"search failed for: {q}",
+                })
 
     return dedupe_results(results)
