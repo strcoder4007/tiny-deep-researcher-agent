@@ -383,14 +383,27 @@ def extract_final_answer(text: str) -> Optional[str]:
 
 
 def chat(
-    messages: List[BaseMessage], llm: BaseChatModel, stream_final: bool = False
+    messages: List[BaseMessage],
+    llm: BaseChatModel,
+    stream_final: bool = False,
+    on_event: Optional[Any] = None,
 ) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
     """Send messages to the LLM.
 
     Returns (text, toolcalls, info) where:
       - toolcalls is a list of {"tool": name, "args": {...}} (empty list if no tool call)
       - info is {"elapsed": float, "tokens": int, "prompt_tokens": int, "ttft": float}
+
+    ``on_event`` receives dict events (``reasoning`` / ``text`` deltas) for
+    streaming UIs; exceptions from the callback are ignored.
     """
+    def _emit(event: Dict[str, Any]) -> None:
+        if on_event is not None:
+            try:
+                on_event(event)
+            except Exception:
+                pass
+
     logutil._print(logutil.stage("llm") + " calling …")
     started = time.perf_counter()
     first_token_time: Optional[float] = None
@@ -433,6 +446,7 @@ def chat(
         reasoning_delta = extra.get("reasoning_content") or extra.get("reasoning")
         if reasoning_delta:
             reasoning_chunks.append(str(reasoning_delta))
+            _emit({"type": "reasoning", "delta": str(reasoning_delta)})
             # Show reasoning live, dimmed, before any content — every turn,
             # in the same position. (Suppressed in quiet/JSON mode.)
             if not logutil._quiet:
@@ -477,10 +491,12 @@ def chat(
                     # (the final answer), start streaming it live.
                     _close_reasoning()
                     _streaming = True
+                    _emit({"type": "text", "delta": stripped})
                     print(logutil.C.CYAN, end="", flush=True)
                     print(stripped, end="", flush=True)
             elif _streaming and not _structured_detected:
                 # Continue streaming: chunks are deltas, print as-is.
+                _emit({"type": "text", "delta": str(content)})
                 print(str(content), end="", flush=True)
 
     if _reasoning_loop:
@@ -506,6 +522,7 @@ def chat(
         if _flush and not _flush.startswith(("{", "[", "```", "<tool_call")):
             _close_reasoning()
             _streaming = True
+            _emit({"type": "text", "delta": _flush})
             print(logutil.C.CYAN, end="", flush=True)
             print(_flush, end="", flush=True)
     _close_reasoning()

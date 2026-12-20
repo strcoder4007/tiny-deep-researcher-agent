@@ -144,6 +144,18 @@ TRAFFIC_MAX_CHARS = int(os.getenv("TRAFFIC_MAX_CHARS", "20000"))
 # Markdown report export (CLI --report, or REPORT_DIR default path).
 REPORT_DIR = Path(os.getenv("REPORT_DIR", "reports"))
 
+# HTTP API for the separate assistant-ui frontend (python -m research_agent.server).
+API_HOST = os.getenv("API_HOST", "127.0.0.1")
+API_PORT = int(os.getenv("API_PORT", "8000"))
+API_CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "API_CORS_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if origin.strip()
+]
+
 # Long-term memory (Chroma vector store persisted under MEMORY_DIR).
 MEMORY_DIR = Path(os.getenv("MEMORY_DIR", "advanced_memory"))
 # Text chunks are split with this size/overlap before embedding.

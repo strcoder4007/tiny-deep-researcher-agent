@@ -107,6 +107,25 @@ the answer, and `llm.chat()` prints it in dim text under `[reasoning]` before
 the tool call or final answer. The trace never enters the message history.
 Because thinking and the answer share `LLM_MAX_TOKENS`, the default cap is 16384.
 
+## Web UI (assistant-ui)
+
+A separate Next.js frontend lives in its own repo at `../tiny-deep-researcher-ui`
+(not part of this repo). The agent exposes a local streaming API for it:
+
+```bash
+# terminal 1: streaming agent API (default http://127.0.0.1:8000)
+.venv/bin/python -m research_agent.server
+
+# terminal 2 (in the UI repo)
+cd ../tiny-deep-researcher-ui
+npm run dev
+```
+
+`POST /api/chat` accepts `{"messages": [{"role": "user"|"assistant", "text": "..."}]}`
+and streams newline-delimited JSON events (`start`, `reasoning`, `text`,
+`tool_start`, `tool_result`, `final`, `error`). Configure with `API_HOST`,
+`API_PORT`, and `API_CORS_ORIGINS` (default allows `localhost:3000`).
+
 ## Tests
 
 ```bash

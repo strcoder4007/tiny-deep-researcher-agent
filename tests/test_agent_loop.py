@@ -75,6 +75,82 @@ class _FakeHistory:
         self.added.append((query, answer))
 
 
+def test_run_emits_streaming_events(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "TRAFFIC_LOG", False)
+    monkeypatch.setattr(config, "CITATION_CHECK", False)
+    monkeypatch.setattr(config, "RESEARCH_ROUND_LIMIT", 5)
+    monkeypatch.setattr(llm, "build_system_prompt", lambda *a, **k: "sys")
+
+    info = {
+        "elapsed": 0.1,
+        "tokens": 10,
+        "prompt_tokens": 5,
+        "ttft": 0.0,
+        "streamed": False,
+    }
+    responses = iter(
+        [
+            (
+                '```json\n{"tool": "web_search", "args": {"query": "x"}}\n```',
+                [{"tool": "web_search", "args": {"query": "x"}}],
+                info,
+            ),
+            ("final answer", [], info),
+        ]
+    )
+
+    def fake_chat(messages, llm, stream_final=False, on_event=None):
+        text, calls, info = next(responses)
+        if on_event is not None:
+            on_event({"type": "reasoning", "delta": "thinking"})
+            if not calls:
+                on_event({"type": "text", "delta": text})
+        return text, calls, info
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    monkeypatch.setattr(
+        agent,
+        "get_tool",
+        lambda name: {
+            "fn": lambda **kwargs: {"ok": True},
+            "schema": [],
+        }
+        if name in ("web_search", "fetch_page")
+        else None,
+    )
+
+    events = []
+    result = agent.run(
+        "q",
+        tools=_FakeTools(),
+        max_steps=2,
+        verbose=False,
+        stream_final=True,
+        on_event=events.append,
+    )
+
+    assert result["answer"] == "final answer"
+    types = [event["type"] for event in events]
+    assert "reasoning" in types
+    assert "text" in types
+    assert "tool_start" in types
+    assert "tool_result" in types
+
+
+def test_server_history_and_query():
+    from research_agent import server
+
+    messages = [
+        server.ChatMessage(role="user", text="old question"),
+        server.ChatMessage(role="assistant", text="old answer"),
+        server.ChatMessage(role="user", text="new question"),
+    ]
+    history, query = server._history_and_query(messages)
+    assert query == "new question"
+    assert len(history) == 1
+
+
 def test_finalize_step_empty_answer_records_error(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "TRAFFIC_LOG", False)

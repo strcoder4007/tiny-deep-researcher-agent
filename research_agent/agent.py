@@ -14,7 +14,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langsmith import traceable
@@ -489,12 +489,22 @@ def run(
     verbose: bool = True,
     history: Optional[ConversationMemory] = None,
     stream_final: Optional[bool] = None,
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Run the agent loop on ``query`` and return a result dict.
 
     ``history`` is an optional ``ConversationMemory`` whose previous
     turns are prepended to the message list so the model sees context.
+    ``on_event`` receives progress events (reasoning/text deltas and tool
+    start/result events) for streaming UIs.
     """
+    def _emit(event: Dict[str, Any]) -> None:
+        if on_event is not None:
+            try:
+                on_event(event)
+            except Exception:
+                pass
+
     tools = tools or build_tools()
     init_tools(tools)
     stream_final = config.STREAM_FINAL if stream_final is None else stream_final
@@ -576,7 +586,9 @@ def run(
                 messages=_messages_for_traffic(messages),
             )
             try:
-                text, calls, info = llm.chat(messages, tools.llm, stream_final=stream_final)
+                text, calls, info = llm.chat(
+                    messages, tools.llm, stream_final=stream_final, on_event=_emit
+                )
             except Exception as exc:
                 errors.append(f"step {step}: llm call failed: {type(exc).__name__}: {exc}")
                 logutil._print(logutil.error(f"llm call failed: {exc}"))
@@ -614,7 +626,9 @@ def run(
             messages=_messages_for_traffic(messages),
         )
         try:
-            text, calls, info = llm.chat(messages, tools.llm, stream_final=stream_final)
+            text, calls, info = llm.chat(
+                messages, tools.llm, stream_final=stream_final, on_event=_emit
+            )
         except Exception as exc:
             # Timeout / connection failure: fail the run fast instead of
             # hanging (the openai client's internal retries already ran).
@@ -647,7 +661,9 @@ def run(
                 messages=_messages_for_traffic(messages),
             )
             try:
-                text, nudge_calls, nudge_info = llm.chat(messages, tools.llm, stream_final=stream_final)
+                text, nudge_calls, nudge_info = llm.chat(
+                    messages, tools.llm, stream_final=stream_final, on_event=_emit
+                )
             except Exception as exc:
                 errors.append(f"step {step}: llm call failed: {type(exc).__name__}: {exc}")
                 logutil._print(logutil.error(f"llm call failed: {exc}"))
@@ -717,6 +733,14 @@ def run(
                 logutil._print(logutil.tool_step(step, "final(text)", preview))
             break
 
+        for call in calls:
+            _emit({
+                "type": "tool_start",
+                "step": step,
+                "tool": call.get("tool"),
+                "args": call.get("args"),
+            })
+
         # Execute all tool calls in parallel, keeping results aligned with
         # the calls (several calls to the same tool must not overwrite).
         # tool_time is WALL time for the whole parallel batch, so it sums
@@ -746,6 +770,15 @@ def run(
                 "tool_result", step=step, tool=name, args=call.get("args"),
                 result=result, elapsed=round(elapsed, 3), errors=call_errors,
             )
+            _emit({
+                "type": "tool_result",
+                "step": step,
+                "tool": name,
+                "args": call.get("args"),
+                "elapsed": round(elapsed, 3),
+                "error": _is_error_result(result),
+                "result": _preview(result)[:1500],
+            })
             if verbose:
                 _log_tool(step, name, result, elapsed)
 
@@ -879,6 +912,15 @@ def run(
                             "fetch", step=step, url=url, result=res,
                             elapsed=round(time.perf_counter() - started_f, 3),
                         )
+                        _emit({
+                            "type": "tool_result",
+                            "step": step,
+                            "tool": "fetch_page(auto)",
+                            "args": {"url": url},
+                            "elapsed": round(time.perf_counter() - started_f, 3),
+                            "error": _is_error_result(res),
+                            "result": _preview(res)[:1500],
+                        })
                         if verbose:
                             _log_tool(step, "fetch_page(auto)", res, time.perf_counter() - started_f)
                 finally:

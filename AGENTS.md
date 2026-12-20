@@ -62,6 +62,7 @@ tiny-deep-researcher/
 │   ├── __main__.py         # Entry point (loads .env, runs CLI)
 │   ├── config.py           # All env-read constants
 │   ├── agent.py            # run() — custom tool-calling loop
+│   ├── server.py           # FastAPI streaming API for the separate assistant-ui repo
 │   ├── llm.py              # system prompt + tool-call parsing
 │   ├── memory.py           # Chroma add/query, ConversationMemory
 │   ├── citations.py        # URL verification + References
@@ -211,6 +212,7 @@ All env-read constants live in `config.py`; edit `.env` directly. Key keys:
 `SEARCH_RESULTS_PER_QUERY`, `SEARCH_PROVIDER`, `YDC_API_KEY`,
 `SEARCH_FALLBACK`, `SEARCH_FALLBACK_COOLDOWN`, `MAX_INITIAL_SEARCHES`,
 `SEARCH_HIGHLIGHT_CHARS`, `FETCH_READER_PROXY`, `BLOCK_PRIVATE_URLS`,
+`FETCH_ERROR_CACHE_TTL`, `API_HOST`, `API_PORT`, `API_CORS_ORIGINS`,
 `CITATION_CHECK`, `MAX_CITATION_URLS`, `TRAFFIC_LOG`, `TRAFFIC_MAX_CHARS`,
 `REPORT_DIR`, `REQUEST_TIMEOUT`, `MAX_PAGE_CHARS`,
 `MAX_AGENT_STEPS`, `RESEARCH_ROUND_LIMIT`, `AUTO_FETCH_TOP_N`,

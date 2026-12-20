@@ -12,3 +12,5 @@ pypdf
 pydantic
 langsmith
 python-dotenv
+fastapi
+uvicorn[standard]

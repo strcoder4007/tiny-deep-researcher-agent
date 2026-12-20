@@ -15,6 +15,10 @@ def set_quiet(value: bool) -> None:
     _quiet = value
 
 
+def is_quiet() -> bool:
+    return _quiet
+
+
 def set_log_file(path: str) -> None:
     global _log_file
     _log_file = open(path, "a", encoding="utf-8")
