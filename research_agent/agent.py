@@ -330,6 +330,12 @@ def _execute_tool(
     entry = get_tool(name)
     if entry is None:
         return name, {"error": f"unknown tool: {name}"}, [f"step {step}: unknown tool {name}"], 0.0
+    # Models sometimes copy arguments from a similar tool (e.g. read_file's
+    # `limit` on write_file). Ignore keys the tool does not declare instead
+    # of failing an otherwise valid call.
+    allowed = {arg["name"] for arg in entry["schema"]}
+    if any(key not in allowed for key in args):
+        args = {key: value for key, value in args.items() if key in allowed}
     try:
         result = entry["fn"](**args)
         return name, result, [], time.perf_counter() - started

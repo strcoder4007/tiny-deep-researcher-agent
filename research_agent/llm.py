@@ -112,6 +112,16 @@ def build_system_prompt(catalog: str, sources_note: str = "") -> str:
     )
 
 
+_TOOL_PAYLOAD_RE = re.compile(
+    r'"tool"\s*:|<tool_call|<function=|<parameter=', re.IGNORECASE
+)
+
+
+def _looks_like_tool_payload(text: str) -> bool:
+    """True when streamed text contains a tool-call marker."""
+    return bool(_TOOL_PAYLOAD_RE.search(text or ""))
+
+
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.S)
 _FUNCTION_RE = re.compile(r"<function=([\w.\-]+)>(.*?)</function>", re.S)
 _PARAM_RE = re.compile(r"<parameter=([\w.\-]+)>(.*?)</parameter>", re.S)
@@ -418,6 +428,7 @@ def chat(
     _buffer: List[str] = []
     _streaming = False
     _structured_detected = False
+    _stream_tail = ""
     _reasoning_open = False
     _reasoning_loop = False
     _reasoning_block_buf = ""
@@ -489,27 +500,38 @@ def chat(
         if content:
             if first_token_time is None:
                 first_token_time = time.perf_counter()
-            chunks.append(str(content))
+            content_text = str(content)
+            chunks.append(content_text)
             # Heuristic: decide from the accumulated buffer whether this
             # turn is structured (JSON tool call / fence) or plain text.
             # Only plain text is streamed live; structured output never is.
-            if stream_final and not _streaming and not _structured_detected:
-                _buffer.append(str(content))
-                stripped = "".join(_buffer).strip()
-                if stripped.startswith(("{", "[", "```", "<tool_call")):
-                    _structured_detected = True
-                elif len(stripped) > 50 and not any(c in stripped for c in "{["):
-                    # No structured markers after 50 chars — plain text
-                    # (the final answer), start streaming it live.
-                    _close_reasoning()
-                    _streaming = True
-                    _emit({"type": "text", "delta": stripped})
-                    print(logutil.C.CYAN, end="", flush=True)
-                    print(stripped, end="", flush=True)
-            elif _streaming and not _structured_detected:
-                # Continue streaming: chunks are deltas, print as-is.
-                _emit({"type": "text", "delta": str(content)})
-                print(str(content), end="", flush=True)
+            if stream_final and not _structured_detected:
+                _stream_tail = (_stream_tail + content_text)[-400:]
+                if _streaming:
+                    # Prose can precede a tool call; stop streaming as soon
+                    # as a tool payload appears instead of dumping code/JSON.
+                    if _looks_like_tool_payload(_stream_tail):
+                        _structured_detected = True
+                    else:
+                        _emit({"type": "text", "delta": content_text})
+                        if not logutil._quiet:
+                            print(content_text, end="", flush=True)
+                else:
+                    _buffer.append(content_text)
+                    stripped = "".join(_buffer).strip()
+                    if stripped.startswith(
+                        ("{", "[", "```", "<tool_call")
+                    ) or _looks_like_tool_payload(stripped):
+                        _structured_detected = True
+                    elif len(stripped) > 50 and not any(c in stripped for c in "{["):
+                        # No structured markers after 50 chars — plain text
+                        # (the final answer), start streaming it live.
+                        _close_reasoning()
+                        _streaming = True
+                        _emit({"type": "text", "delta": stripped})
+                        if not logutil._quiet:
+                            print(logutil.C.CYAN, end="", flush=True)
+                            print(stripped, end="", flush=True)
 
     if _reasoning_loop:
         _close_stream = getattr(stream_iter, "close", None)
@@ -531,17 +553,22 @@ def chat(
     # by the CLI after the summary.
     if stream_final and not _streaming and not _structured_detected and _buffer:
         _flush = "".join(_buffer).strip()
-        if _flush and not _flush.startswith(("{", "[", "```", "<tool_call")):
+        if (
+            _flush
+            and not _flush.startswith(("{", "[", "```", "<tool_call"))
+            and not _looks_like_tool_payload(_flush)
+        ):
             _close_reasoning()
             _streaming = True
             _emit({"type": "text", "delta": _flush})
-            print(logutil.C.CYAN, end="", flush=True)
-            print(_flush, end="", flush=True)
+            if not logutil._quiet:
+                print(logutil.C.CYAN, end="", flush=True)
+                print(_flush, end="", flush=True)
     _close_reasoning()
 
     # If we were streaming plain text, print a newline at the end.
     streamed = _streaming and not _structured_detected
-    if streamed:
+    if streamed and not logutil._quiet:
         print(logutil.C.RESET)
         print()
 

@@ -183,6 +183,19 @@ def test_tokens_per_second_helper():
     assert logutil.tokens_per_second(100, 0.0, elapsed=0.5, ttft=0.5) == 0.0
 
 
+def test_execute_tool_ignores_unknown_args(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FILE_WORKSPACE_DIR", str(tmp_path))
+    name, result, errors, _ = agent._execute_tool(
+        "write_file",
+        {"path": "x.txt", "content": "hi", "limit": 200},
+        1,
+    )
+    assert name == "write_file"
+    assert errors == []
+    assert "error" not in result
+    assert (tmp_path / "x.txt").read_text() == "hi"
+
+
 def test_server_history_and_query():
     from research_agent import server
 

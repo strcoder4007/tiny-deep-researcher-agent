@@ -61,6 +61,7 @@ def _gpu_info() -> Optional[dict]:
     return None
 
 
+@lru_cache(maxsize=1)
 def _server_native_ctx() -> Optional[int]:
     """Native (trained) context from the server's /models meta, or None."""
     try:

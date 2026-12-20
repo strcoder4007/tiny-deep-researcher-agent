@@ -58,6 +58,17 @@ def test_varied_reasoning_does_not_trigger():
     assert text == "done"
 
 
+def test_prose_before_tool_call_is_not_streamed():
+    chunks = [
+        Chunk(content="I'll rewrite the snake game with a completely different art style. "),
+        Chunk(content='```json\n{"tool": "write_file", "args": {"path": "snake.html", "content": "<html>"}}\n```'),
+        Chunk(usage=True),
+    ]
+    text, calls, info, fake = _run(chunks)
+    assert calls and calls[0]["tool"] == "write_file"
+    assert info["streamed"] is False
+
+
 def test_estimated_usage_counts_reasoning_tokens():
     chunks = [
         Chunk(reasoning="Thinking through the answer carefully. " * 4),
