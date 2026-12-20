@@ -6,6 +6,7 @@ from research_agent import config
 from research_agent.agent import _looks_like_failed_tool_call
 from research_agent.tools.file_tools import (
     append_file,
+    delete_file,
     edit_file,
     list_files,
     read_file,
@@ -109,6 +110,22 @@ def test_append_and_list(ws):
     assert "a/c/d.txt" in entries
     assert "log.txt" in entries
     assert not any(e.startswith(".git") or e.startswith("node_modules") for e in entries)
+
+
+def test_delete_file(ws):
+    write_file("sub/keep.txt", "keep")
+    write_file("sub/gone.txt", "delete me")
+    result = delete_file("sub/gone.txt")
+    assert result == {"path": "sub/gone.txt", "deleted": True}
+    assert not (ws / "sub/gone.txt").exists()
+    assert (ws / "sub/keep.txt").exists()
+
+    assert "no such file" in delete_file("sub/gone.txt")["error"]
+    assert "is a directory" in delete_file("sub")["error"]
+    assert "escapes" in delete_file("../outside.txt")["error"]
+    (ws / ".env").write_text("SECRET=1")
+    assert "denied" in delete_file(".env")["error"]
+    assert (ws / ".env").exists()
 
 
 def test_binary_and_oversize_refused(ws, monkeypatch):

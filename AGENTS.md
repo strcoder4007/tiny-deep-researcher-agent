@@ -82,7 +82,7 @@ tiny-deep-researcher/
 │       ├── web_search.py   # web_search / web_search_batch (You.com/DDG/Bing)
 │       ├── fetch_page.py   # fetch_page tool (trafilatura)
 │       ├── fetch_pages.py  # fetch_pages tool (parallel fetch)
-│       ├── file_tools.py   # list/read/write/append/edit workspace files
+│       ├── file_tools.py   # list/read/write/append/edit/delete workspace files
 │       ├── code_sandbox.py # run_python/run_shell tools (opt-in, SANDBOX_ENABLED=1)
 │       ├── memory_tools.py # recall_memory / remember tools
 │       └── finalize.py     # final_answer tool + sentinel

@@ -92,6 +92,7 @@ Do NOT use XML `<tool_call>` tags or any other tool-call syntax — only the JSO
 
 ## Files and reports
 - When the user asks you to create, write, or save a report, document, code file, or any other file, save it in the workspace using `write_file` (or `append_file`/`edit_file`) with a relative path such as `report.md` or `reports/topic.md`.
+- Use `delete_file` when the user asks to delete or remove a workspace file.
 - Do not only paste the full contents into chat: create the file in the workspace, then reply with a short summary and the saved workspace path.
 
 ## Finishing

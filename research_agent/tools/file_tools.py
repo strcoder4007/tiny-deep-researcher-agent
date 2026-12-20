@@ -231,3 +231,20 @@ def edit_file(path: str, old_string: str, new_string: str) -> Dict[str, Any]:
         "replacements": 1,
         "bytes": len(new_text.encode("utf-8")),
     }
+
+
+@tool
+def delete_file(path: str) -> Dict[str, Any]:
+    """Delete a file from the workspace (path is relative to the workspace root)."""
+    p, err = _resolve(path)
+    if err is not None:
+        return err
+    if not p.exists():
+        return {"error": f"no such file: {path}"}
+    if p.is_dir():
+        return {"error": f"is a directory: {path}"}
+    try:
+        p.unlink()
+    except OSError as exc:
+        return {"error": f"cannot delete {path}: {exc}"}
+    return {"path": _rel(p), "deleted": True}
