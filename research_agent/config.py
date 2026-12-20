@@ -357,12 +357,18 @@ AUTO_FETCH_MIN_SUCCESSFUL = int(os.getenv("AUTO_FETCH_MIN_SUCCESSFUL", "3"))
 # 0 disables retrieval and appends the truncated page text as before.
 RETRIEVE_TOP_K = int(os.getenv("RETRIEVE_TOP_K", "8"))
 
-# Code sandbox tool (tools/code_sandbox.py). Off by default: the agent reads
-# untrusted web pages, and a hostile page can ask the model to run code.
+# Code execution sandbox (tools/code_sandbox.py). Off by default: the agent
+# reads untrusted web pages, and a hostile page can ask the model to run code.
 SANDBOX_ENABLED = os.getenv("SANDBOX_ENABLED", "0") == "1"
 SANDBOX_TIMEOUT = int(os.getenv("SANDBOX_TIMEOUT", "10"))
 SANDBOX_MAX_OUTPUT_CHARS = int(os.getenv("SANDBOX_MAX_OUTPUT_CHARS", "4000"))
 SANDBOX_MEMORY_MB = int(os.getenv("SANDBOX_MEMORY_MB", "1024"))
+# Per-run approval: "ask" (default) prompts the user; "auto" runs immediately.
+SANDBOX_APPROVAL = os.getenv("SANDBOX_APPROVAL", "ask").lower()
+SANDBOX_APPROVAL_TIMEOUT = int(os.getenv("SANDBOX_APPROVAL_TIMEOUT", "300"))
+# Maximum simultaneous sandbox processes and artifacts returned per run.
+SANDBOX_CONCURRENCY = max(1, int(os.getenv("SANDBOX_CONCURRENCY", "1")))
+SANDBOX_MAX_FILES = int(os.getenv("SANDBOX_MAX_FILES", "50"))
 
 # File tools (tools/file_tools.py): read/write/edit confined to
 # FILE_WORKSPACE_DIR (default: <project root>/workspace, gitignored —

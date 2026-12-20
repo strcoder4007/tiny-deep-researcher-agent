@@ -83,7 +83,7 @@ tiny-deep-researcher/
 │       ├── fetch_page.py   # fetch_page tool (trafilatura)
 │       ├── fetch_pages.py  # fetch_pages tool (parallel fetch)
 │       ├── file_tools.py   # list/read/write/append/edit workspace files
-│       ├── code_sandbox.py # run_python tool (opt-in, SANDBOX_ENABLED=1)
+│       ├── code_sandbox.py # run_python/run_shell tools (opt-in, SANDBOX_ENABLED=1)
 │       ├── memory_tools.py # recall_memory / remember tools
 │       └── finalize.py     # final_answer tool + sentinel
 │
@@ -217,7 +217,9 @@ All env-read constants live in `config.py`; edit `.env` directly. Key keys:
 `REPORT_DIR`, `REQUEST_TIMEOUT`, `MAX_PAGE_CHARS`,
 `MAX_AGENT_STEPS`, `RESEARCH_ROUND_LIMIT`, `AUTO_FETCH_TOP_N`,
 `AUTO_FETCH_SKIP_DOMAINS`, `PREFERRED_DOMAINS`, `RETRIEVE_TOP_K`,
-`SANDBOX_ENABLED`, `SANDBOX_TIMEOUT`, `MEMORY_DIR`, `MEMORY_TOP_K`,
+`SANDBOX_ENABLED`, `SANDBOX_TIMEOUT`, `SANDBOX_APPROVAL`,
+`SANDBOX_APPROVAL_TIMEOUT`, `SANDBOX_CONCURRENCY`, `SANDBOX_MAX_FILES`,
+`MEMORY_DIR`, `MEMORY_TOP_K`,
 `MEMORY_SIMILARITY_THRESHOLD`, `MEMORY_MIN_CHARS`, `CHUNK_SIZE`,
 `CHUNK_OVERLAP`. Optional LangSmith: `LANGCHAIN_TRACING_V2`,
 `LANGCHAIN_API_KEY`, `LANGCHAIN_PROJECT`.

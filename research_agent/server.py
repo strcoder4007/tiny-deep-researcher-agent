@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 import uvicorn
@@ -31,7 +32,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import agent, config, logutil
+from . import agent, config, logutil, security
 from .memory import ConversationMemory
 
 app = FastAPI(title="Tiny Deep Researcher API")
@@ -45,6 +46,9 @@ app.add_middleware(
 )
 
 _run_lock = threading.Lock()
+_approvals_lock = threading.Lock()
+# approval id -> (event, {"approved": bool})
+_pending_approvals: Dict[str, Tuple[threading.Event, Dict[str, bool]]] = {}
 
 
 class ChatMessage(BaseModel):
@@ -55,6 +59,10 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     messages: List[ChatMessage] = Field(default_factory=list)
     max_steps: Optional[int] = None
+
+
+class ApprovalDecision(BaseModel):
+    approved: bool
 
 
 def _history_and_query(
@@ -95,10 +103,32 @@ def _chat_stream(request: ChatRequest):
     def on_event(event: Dict[str, Any]) -> None:
         events.put(event)
 
+    def approval_handler(tool_name: str, tool_args: Dict[str, Any]) -> bool:
+        if config.SANDBOX_APPROVAL != "ask":
+            return True
+        approval_id = uuid.uuid4().hex
+        decision_event = threading.Event()
+        decision = {"approved": False}
+        with _approvals_lock:
+            _pending_approvals[approval_id] = (decision_event, decision)
+        on_event(
+            {
+                "type": "approval_request",
+                "id": approval_id,
+                "tool": tool_name,
+                "args": tool_args,
+            }
+        )
+        decided = decision_event.wait(timeout=config.SANDBOX_APPROVAL_TIMEOUT)
+        with _approvals_lock:
+            _pending_approvals.pop(approval_id, None)
+        return bool(decided and decision.get("approved"))
+
     def worker() -> None:
         with _run_lock:
             previous_quiet = logutil.is_quiet()
             logutil.set_quiet(True)
+            approval_token = security.set_approval_handler(approval_handler)
             try:
                 outcome["result"] = agent.run(
                     query=query,
@@ -115,6 +145,7 @@ def _chat_stream(request: ChatRequest):
             except Exception as exc:  # noqa: BLE001 - report to the UI
                 outcome["error"] = f"{type(exc).__name__}: {exc}"
             finally:
+                security.reset_approval_handler(approval_token)
                 logutil.set_quiet(previous_quiet)
                 events.put(None)
 
@@ -157,6 +188,18 @@ def _chat_stream(request: ChatRequest):
 @app.get("/health")
 def health() -> Dict[str, Any]:
     return {"ok": True, "model": config.LLM_MODEL}
+
+
+@app.post("/api/approvals/{approval_id}")
+def decide_approval(approval_id: str, decision: ApprovalDecision) -> Dict[str, Any]:
+    with _approvals_lock:
+        pending = _pending_approvals.get(approval_id)
+    if pending is None:
+        raise HTTPException(status_code=404, detail="approval request not found or expired")
+    decision_event, box = pending
+    box["approved"] = bool(decision.approved)
+    decision_event.set()
+    return {"ok": True, "approved": box["approved"]}
 
 
 @app.post("/api/chat")

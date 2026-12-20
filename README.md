@@ -187,9 +187,15 @@ user query
   are chunked and embedded, and only the `RETRIEVE_TOP_K` passages closest to
   the query go into the prompt. Full page text stays in `steps`.
 - **Code sandbox** (`research_agent/tools/code_sandbox.py`) — off by default.
-  `SANDBOX_ENABLED=1` adds a `run_python` tool that runs snippets with no
-  network and writes confined to a temp dir. It refuses to run when no
-  isolation wrapper (`sandbox-exec` on macOS, `unshare` on Linux) is available.
+  `SANDBOX_ENABLED=1` adds `run_python` and `run_shell` tools that run offline
+  in `bubblewrap` (Linux) or `sandbox-exec` (macOS), with approval required per
+  execution by default (`SANDBOX_APPROVAL=ask`; CLI prompts, UI shows an
+  Allow/Deny card). The workspace is mounted read-only at `$WORKSPACE_DIR`
+  (`/workspace` on Linux), the working directory is `$OUTPUT_DIR`
+  (`/outputs` on Linux), and files written there are saved under
+  `workspace/outputs/<run-id>/` and returned in the tool result. Output is
+  capped, timeouts kill the whole process group, and it refuses to run when no
+  isolation wrapper is available.
 - **Fetch fallback** — when `trafilatura` extracts nothing (JS-heavy or
   blocked pages), the fetch is retried through a reader proxy (`r.jina.ai`),
   and search-provider highlights are used as a last resort. `BLOCK_PRIVATE_URLS`
@@ -329,11 +335,15 @@ CHUNK_OVERLAP=100
 # Page-level retrieval (0 disables and appends raw page text)
 RETRIEVE_TOP_K=8
 
-# Code sandbox tool (off by default; read the note in the README first)
+# Code sandbox tools (off by default; read the note in the README first)
 SANDBOX_ENABLED=0
 SANDBOX_TIMEOUT=10
 SANDBOX_MAX_OUTPUT_CHARS=4000
 SANDBOX_MEMORY_MB=1024
+SANDBOX_APPROVAL=ask            # ask | auto
+SANDBOX_APPROVAL_TIMEOUT=300
+SANDBOX_CONCURRENCY=1
+SANDBOX_MAX_FILES=50
 ```
 
 ### LangSmith Tracing (optional)
@@ -401,7 +411,7 @@ tiny-deep-researcher/
 │   │   ├── web_search.py   # web_search tool (You.com / DDG / Bing fallback)
 │   │   ├── fetch_page.py   # fetch_page tool (trafilatura)
 │   │   ├── fetch_pages.py  # fetch_pages tool (parallel fetch)
-│   │   ├── code_sandbox.py # run_python tool (opt-in, SANDBOX_ENABLED=1)
+│   │   ├── code_sandbox.py # run_python/run_shell tools (opt-in, SANDBOX_ENABLED=1)
 │   │   ├── memory_tools.py # recall_memory / remember tools
 │   │   └── finalize.py     # final_answer tool + sentinel
 │   └── cli.py              # Interactive REPL

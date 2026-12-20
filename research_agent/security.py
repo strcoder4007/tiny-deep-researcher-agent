@@ -12,8 +12,9 @@ import ipaddress
 import re
 import socket
 import urllib.parse
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
 from . import config
 
@@ -86,6 +87,38 @@ def is_safe_public_url(
         ):
             return False
     return True
+
+
+# --- Approval hook for sandbox tool execution (context-local) ---
+
+ApprovalHandler = Callable[[str, Dict[str, Any]], bool]
+_APPROVAL_HANDLER: ContextVar[Optional[ApprovalHandler]] = ContextVar(
+    "approval_handler", default=None
+)
+
+
+def set_approval_handler(handler: Optional[ApprovalHandler]):
+    """Install an approval callback for the current context (returns token)."""
+    return _APPROVAL_HANDLER.set(handler)
+
+
+def reset_approval_handler(token) -> None:
+    _APPROVAL_HANDLER.reset(token)
+
+
+def request_approval(tool_name: str, args: Dict[str, Any]) -> bool:
+    """Ask the active approval handler, or fall back to SANDBOX_APPROVAL.
+
+    If no handler is installed (e.g. direct tool use), only ``auto`` approves;
+    the safe default is to deny.
+    """
+    handler = _APPROVAL_HANDLER.get()
+    if handler is None:
+        return config.SANDBOX_APPROVAL == "auto"
+    try:
+        return bool(handler(tool_name, args))
+    except Exception:
+        return False
 
 
 # --- Workspace confinement for the file tools (tools/file_tools.py) ---

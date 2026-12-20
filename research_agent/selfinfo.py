@@ -91,7 +91,7 @@ def _sandbox_enabled() -> bool:
     try:
         from .tools import TOOL_REGISTRY
 
-        return "run_python" in TOOL_REGISTRY
+        return "run_python" in TOOL_REGISTRY or "run_shell" in TOOL_REGISTRY
     except Exception:
         return config.SANDBOX_ENABLED
 
@@ -152,7 +152,8 @@ def _format_self_knowledge(f: dict) -> str:
         f"Reports and files requested by the user must be saved there with "
         f"write_file. Code execution: "
         + (
-            "run_python is available."
+            "run_python and run_shell are available (offline sandbox; code can "
+            "read $WORKSPACE_DIR read-only and save outputs via $OUTPUT_DIR)."
             if f.get("sandbox")
             else "run_python is NOT available — do not claim you ran code."
         )

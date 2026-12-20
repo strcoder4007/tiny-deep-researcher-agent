@@ -19,7 +19,7 @@ try:
 except Exception:  # pragma: no cover - older langsmith
     wait_for_all_tracers = None
 
-from . import config, logutil, report, traffic
+from . import config, logutil, report, security, traffic
 from .agent import run
 from .memory import ConversationMemory
 
@@ -46,6 +46,23 @@ def _choose_query() -> str:
     return choice
 
 
+def _approve_execution(tool_name: str, tool_args: dict) -> bool:
+    """Interactive approval prompt for sandbox code execution."""
+    if config.SANDBOX_APPROVAL != "ask":
+        return True
+    if logutil.is_quiet() or not sys.stdin.isatty():
+        return False
+    detail = tool_args.get("code") if tool_name == "run_python" else tool_args.get("command")
+    print()
+    print(logutil.yellow(f"Approval required: {tool_name}"))
+    print(detail or tool_args)
+    try:
+        answer = input(logutil.user("Allow execution? [y/N]: "))
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
 def _run_once(
     query: str,
     args: argparse.Namespace,
@@ -54,6 +71,7 @@ def _run_once(
     quiet = bool(args.json)
     if quiet:
         logutil.set_quiet(True)
+    approval_token = security.set_approval_handler(_approve_execution)
     try:
         result = run(
             query=query,
@@ -63,6 +81,7 @@ def _run_once(
             stream_final=False if (args.no_stream or args.json) else None,
         )
     finally:
+        security.reset_approval_handler(approval_token)
         if quiet:
             logutil.set_quiet(False)
 
