@@ -205,7 +205,10 @@ user query
   `logs/traffic_*.jsonl` with messages sent, parsed calls, tool results,
   fetches, per-call timings and the final answer, for replay/debugging.
 - **Reports** (`research_agent/report.py`) — `--report` writes a markdown file
-  with frontmatter, answer, references and sources consulted.
+  with frontmatter, answer, references and sources consulted into the
+  workspace by default (`REPORT_DIR`, default `workspace/`). When asked for a
+  report or any file in chat, the agent saves it in the workspace with
+  `write_file` and reports the saved path.
 
 ## Memory
 
@@ -299,7 +302,7 @@ BLOCK_PRIVATE_URLS=1          # reject localhost/private targets (SSRF guard)
 CITATION_CHECK=1              # verify cited URLs and append References
 CITATION_CHECK_TIMEOUT=8
 MAX_CITATION_URLS=25
-REPORT_DIR=reports
+REPORT_DIR=workspace           # default report directory (inside FILE_WORKSPACE_DIR)
 TRAFFIC_LOG=1                 # one JSONL file per run under TRAFFIC_LOG_DIR
 TRAFFIC_LOG_DIR=logs
 TRAFFIC_MAX_CHARS=4000

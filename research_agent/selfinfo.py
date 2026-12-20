@@ -149,7 +149,8 @@ def _format_self_knowledge(f: dict) -> str:
         f"- Files: you can read/write only inside the workspace directory "
         f"`{f['workspace']}` (relative paths like `snake.html` — don't "
         f"prefix them with the directory name); secrets like .env are denied. "
-        f"Code execution: "
+        f"Reports and files requested by the user must be saved there with "
+        f"write_file. Code execution: "
         + (
             "run_python is available."
             if f.get("sandbox")

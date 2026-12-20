@@ -90,6 +90,10 @@ Do NOT use XML `<tool_call>` tags or any other tool-call syntax — only the JSO
 - Prefer the fetched page that actually supports the claim over a search-result snippet.
 - Finish with a short `## References` list (one markdown link per line), or let the agent append one.
 
+## Files and reports
+- When the user asks you to create, write, or save a report, document, code file, or any other file, save it in the workspace using `write_file` (or `append_file`/`edit_file`) with a relative path such as `report.md` or `reports/topic.md`.
+- Do not only paste the full contents into chat: create the file in the workspace, then reply with a short summary and the saved workspace path.
+
 ## Finishing
 - When you have everything needed to answer, call the `final_answer` tool with the complete answer, or reply with the answer as plain text.
 - Never output partial answers as tool calls; the final answer must stand on its own.

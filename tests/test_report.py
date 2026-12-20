@@ -39,3 +39,15 @@ def test_write_report(tmp_path):
     path = report.write_report(result, str(tmp_path / "out.md"))
     assert path.exists()
     assert "a" in path.read_text()
+
+
+def test_default_report_dir_is_workspace():
+    from pathlib import Path
+
+    from research_agent import config
+
+    workspace = Path(config.FILE_WORKSPACE_DIR).resolve()
+    assert config.REPORT_DIR == workspace
+    default = report.default_report_path("My query")
+    assert default.parent == workspace
+    assert default.name.startswith("my-query-")

@@ -154,7 +154,7 @@ def main(argv: Optional[list] = None) -> int:
         const="",
         default=None,
         metavar="PATH",
-        help="Write a markdown report (default: reports/<slug>-<time>.md).",
+        help="Write a markdown report (default: workspace/<slug>-<time>.md).",
     )
     args = parser.parse_args(argv)
     if args.json and not args.query:
