@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 import zlib
 from html.parser import HTMLParser
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 from langsmith import traceable
@@ -327,7 +327,7 @@ def _days_to_timelimit(since_days: int) -> Optional[str]:
 def _inject_date_filters(query: str, since_days: int = 0, date_from: Optional[str] = None, date_to: Optional[str] = None) -> str:
     tokens = []
     if since_days > 0 and not date_from:
-        start = (datetime.utcnow() - timedelta(days=since_days)).date().isoformat()
+        start = (datetime.now(timezone.utc) - timedelta(days=since_days)).date().isoformat()
         tokens.append(f"after:{start}")
     if date_from:
         tokens.append(f"after:{date_from}")
@@ -593,12 +593,23 @@ def dedupe_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return unique
 
 
+def domain_matches(domain: str, suffix: str) -> bool:
+    """True when ``domain`` equals ``suffix`` or is a subdomain of it.
+
+    Plain substring matching false-positives ("x.com" in "phoenix.com",
+    "nature.com" in "fakenature.com"); require a label boundary.
+    """
+    domain = (domain or "").lower()
+    suffix = (suffix or "").lower()
+    return domain == suffix or domain.endswith("." + suffix)
+
+
 def rank_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Stable-sort preferred domains first, preserving provider order otherwise."""
     def rank(item: Dict[str, Any]) -> int:
         url = str(item.get("url") or "")
-        domain = urllib.parse.urlparse(url).netloc.lower()
-        return 0 if any(pref in domain for pref in config.PREFERRED_DOMAINS) else 1
+        domain = (urllib.parse.urlparse(url).hostname or "").lower()
+        return 0 if any(domain_matches(domain, pref) for pref in config.PREFERRED_DOMAINS) else 1
 
     return sorted(results, key=rank)
 
@@ -838,14 +849,25 @@ def fetch_url(url: str, timeout: int = config.REQUEST_TIMEOUT) -> Optional[Tuple
     if config.FETCH_CACHE_TTL > 0:
         with _fetch_cache_lock:
             hit = _fetch_cache.get(url)
-            if hit and time.time() - hit[0] < config.FETCH_CACHE_TTL:
-                return hit[1]
+        if hit:
+            ts, cached = hit
+            ttl = config.FETCH_CACHE_TTL
+            if cached is None or (
+                isinstance(cached, tuple) and cached[0] == "error"
+            ):
+                ttl = min(ttl, config.FETCH_ERROR_CACHE_TTL)
+            if ttl > 0 and time.time() - ts < ttl:
+                return cached
     result = _fetch_url_uncached(url, timeout)
     if config.FETCH_CACHE_TTL > 0:
-        with _fetch_cache_lock:
-            _fetch_cache[url] = (time.time(), result)
-            while len(_fetch_cache) > config.FETCH_CACHE_MAX:
-                _fetch_cache.pop(next(iter(_fetch_cache)))
+        is_error = result is None or (
+            isinstance(result, tuple) and result[0] == "error"
+        )
+        if not is_error or config.FETCH_ERROR_CACHE_TTL > 0:
+            with _fetch_cache_lock:
+                _fetch_cache[url] = (time.time(), result)
+                while len(_fetch_cache) > config.FETCH_CACHE_MAX:
+                    _fetch_cache.pop(next(iter(_fetch_cache)))
     return result
 
 
@@ -908,7 +930,7 @@ def _fetch_url_uncached(url: str, timeout: int) -> Optional[Tuple[str, str]]:
 
 
 def timestamp() -> str:
-    return datetime.utcnow().isoformat()
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _repair_json_escapes(s: str) -> str:

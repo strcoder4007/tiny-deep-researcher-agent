@@ -116,3 +116,14 @@ def test_rank_prefers_preferred_domain(monkeypatch):
         [{"url": "https://other.com/x"}, {"url": "https://python.org/y"}]
     )
     assert ranked[0]["url"] == "https://python.org/y"
+
+
+def test_rank_requires_domain_label_boundary(monkeypatch):
+    monkeypatch.setattr(config, "PREFERRED_DOMAINS", ["python.org"])
+    ranked = base.rank_results(
+        [
+            {"url": "https://fakepython.org/x"},
+            {"url": "https://docs.python.org/y"},
+        ]
+    )
+    assert ranked[0]["url"] == "https://docs.python.org/y"

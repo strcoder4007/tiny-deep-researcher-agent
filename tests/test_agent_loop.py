@@ -1,5 +1,7 @@
 """Agent-loop regression tests for batch search handling and loop exits."""
 
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
 from research_agent import agent, config, llm
 
 
@@ -27,9 +29,50 @@ def test_search_result_groups():
     assert agent._search_result_groups("fetch_page", {"url": "x"}) == []
 
 
+def test_is_follow_up_requires_deictic_or_phrase():
+    assert agent._is_follow_up("and the price?") is True
+    assert agent._is_follow_up("What about the specs?") is True
+    assert agent._is_follow_up("What is its price?") is True
+    assert agent._is_follow_up("Who is the president?") is False
+    assert agent._is_follow_up("What is the capital of France?") is False
+    assert agent._is_follow_up("tools for web scraping") is False
+
+
+def test_recall_memory_inserted_before_current_query(monkeypatch):
+    monkeypatch.setattr(
+        agent.memory,
+        "query_memory",
+        lambda *a, **k: [{"content": "prior fact", "score": 0.9}],
+    )
+    messages = [
+        SystemMessage(content="sys"),
+        HumanMessage(content="old q"),
+        AIMessage(content="old a"),
+        HumanMessage(content="and the price?"),
+    ]
+    agent._maybe_recall_memory(messages, "and the price?", None)
+    contents = [m.content for m in messages]
+    assert contents[0] == "sys"
+    assert contents[1] == "old q"
+    assert contents[2] == "old a"
+    assert "prior fact" in contents[3]
+    assert contents[4] == "and the price?"
+
+
 class _FakeTools:
     llm = object()
     text_splitter = None
+
+
+class _FakeHistory:
+    def __init__(self):
+        self.added = []
+
+    def messages(self):
+        return []
+
+    def add(self, query, answer):
+        self.added.append((query, answer))
 
 
 def test_finalize_step_empty_answer_records_error(tmp_path, monkeypatch):
@@ -48,8 +91,17 @@ def test_finalize_step_empty_answer_records_error(tmp_path, monkeypatch):
         "streamed": False,
     }
     monkeypatch.setattr(llm, "chat", lambda *a, **k: (text, calls, info))
+    history = _FakeHistory()
 
-    result = agent.run("q", tools=_FakeTools(), max_steps=1, verbose=False, stream_final=False)
+    result = agent.run(
+        "q",
+        tools=_FakeTools(),
+        max_steps=1,
+        verbose=False,
+        history=history,
+        stream_final=False,
+    )
 
     assert result["answer"] == ""
     assert any("finalize step produced no answer" in e for e in result["errors"])
+    assert history.added == []

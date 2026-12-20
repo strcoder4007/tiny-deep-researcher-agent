@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from langchain_core.documents import Document
@@ -80,12 +80,31 @@ def add_to_memory(
         return []
     # Compare against the 5 most similar stored chunks: Chroma already ranks
     # them, and embedding 100 candidates per chunk made every write slow.
-    existing = tools.vectorstore.similarity_search(text, k=5)
+    # Probe with a bounded prefix (the embedding model truncates long text
+    # anyway) instead of embedding a whole multi-page document.
+    probe = text[: max(config.CHUNK_SIZE * 4, config.CHUNK_SIZE)]
+    existing = tools.vectorstore.similarity_search(probe, k=5)
     filtered: List[Document] = []
+    kept_embeddings: List[List[float]] = []
     for doc in docs:
-        if _is_duplicate(doc, existing, tools.embedder):
+        try:
+            new_emb: Optional[List[float]] = tools.embedder.embed_query(
+                doc.page_content
+            )
+        except Exception:
+            new_emb = None
+        if _is_duplicate(doc, existing, tools.embedder, new_emb):
+            continue
+        # Also dedupe against earlier chunks from the same write; without
+        # this near-identical chunks in one document all get stored.
+        if new_emb is not None and any(
+            cosine_similarity(new_emb, kept) >= config.MEMORY_SIMILARITY_THRESHOLD
+            for kept in kept_embeddings
+        ):
             continue
         filtered.append(doc)
+        if new_emb is not None:
+            kept_embeddings.append(new_emb)
     if not filtered:
         return []
     tools.vectorstore.add_documents(filtered)
@@ -98,14 +117,16 @@ def _is_duplicate(
     doc: Document,
     existing: List[Document],
     embedder: Embeddings,
+    new_emb: Optional[List[float]] = None,
 ) -> bool:
     """Return True if doc's content is a near-duplicate of an
     existing chunk (cosine similarity >= threshold).
     """
-    try:
-        new_emb = embedder.embed_query(doc.page_content)
-    except Exception:
-        return False
+    if new_emb is None:
+        try:
+            new_emb = embedder.embed_query(doc.page_content)
+        except Exception:
+            return False
     for ex in existing:
         try:
             ex_emb = embedder.embed_query(ex.page_content)
@@ -125,7 +146,12 @@ def _recency_boost(meta: Dict[str, Any]) -> float:
         dt = datetime.fromisoformat(ts)
     except Exception:
         return 0.0
-    age_hours = max((datetime.utcnow() - dt).total_seconds() / 3600, 0.1)
+    # Older entries stored naive UTC timestamps; normalize both forms.
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    age_hours = max(
+        (datetime.now(timezone.utc) - dt).total_seconds() / 3600, 0.1
+    )
     return 1.0 / (1.0 + age_hours / 24.0)
 
 

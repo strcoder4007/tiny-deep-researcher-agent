@@ -120,6 +120,8 @@ MAX_CITATION_URLS = int(os.getenv("MAX_CITATION_URLS", "25"))
 # URL fetch cache (TTL in seconds; 0 disables).  Caches both successes
 # and failures (negative cache) so repeated dead URLs don't waste time.
 FETCH_CACHE_TTL = int(os.getenv("FETCH_CACHE_TTL", "3600"))
+# Failed fetches are cached for a shorter time so transient errors recover.
+FETCH_ERROR_CACHE_TTL = int(os.getenv("FETCH_ERROR_CACHE_TTL", "300"))
 FETCH_CACHE_MAX = int(os.getenv("FETCH_CACHE_MAX", "500"))
 
 # Adaptive auto-fetch waves: after the first wave, check whether the

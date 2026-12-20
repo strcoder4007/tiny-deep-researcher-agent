@@ -9,9 +9,10 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -36,6 +37,7 @@ from .tools import (
     ResearchTools,
     build_catalog,
     build_tools,
+    domain_matches,
     get_tool,
     init_tools,
     _extract_json_object,
@@ -115,14 +117,9 @@ def _log_tool(step: int, name: str, result: Any, elapsed: float = 0.0) -> None:
     logutil._print(logutil.tool_result(result))
 
 
-def _domain_matches(domain: str, suffix: str) -> bool:
-    """True when `domain` equals `suffix` or is a subdomain of it.
-
-    Plain substring matching false-positives ("x.com" in "phoenix.com",
-    "nature.com" in "fakenature.com"); require a label boundary.
-    """
-    suffix = suffix.lower()
-    return domain == suffix or domain.endswith("." + suffix)
+# Kept as a module-level alias for older callers; implementation lives in
+# tools/base.py so search ranking and auto-fetch share one matcher.
+_domain_matches = domain_matches
 
 
 def _for_message(result: Any) -> str:
@@ -266,25 +263,34 @@ def _summarize_old_messages(
         return f"(earlier {len(old_msgs)} messages summarized)"
 
 
+_FOLLOW_UP_START_RE = re.compile(
+    r"^(?:and the|what about|how about|tell me more|what else|any more|"
+    r"further|also|too|the same|similar|like that|regarding that|"
+    r"on that|about that|for that)\b",
+    re.IGNORECASE,
+)
+_DEICTIC_RE = re.compile(
+    r"\b(?:it|its|it's|that|those|these|this|they|them|their|"
+    r"he|she|him|her|his|above|earlier|previous|same|similar|"
+    r"more|else|also|too)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_follow_up(query: str) -> bool:
     """Detect short/deictic follow-up questions that likely relate
     to prior research (e.g. 'and the price?', 'what about the
     specs?').  These should hit recall_memory before new searches.
+
+    Standalone short questions ("Who is the president?") are not follow-ups;
+    they must either open with a follow-up phrase or refer back deictically.
     """
-    q = query.strip().lower()
+    q = query.strip()
     if len(q) > 120:
         return False
-    follow_up_markers = [
-        "and the", "what about", "how about", "tell me more",
-        "what else", "any more", "further", "also", "too",
-        "the same", "similar", "like that", "regarding that",
-        "on that", "about that", "for that",
-    ]
-    return any(q.startswith(m) for m in follow_up_markers) or (
-        len(q) < 60 and not q.startswith("what") and not q.startswith("how")
-        and "?" in q
-        and not any(q.startswith(w) for w in ("tell", "explain", "describe", "summarize", "compare"))
-    )
+    if _FOLLOW_UP_START_RE.search(q):
+        return True
+    return len(q) < 80 and bool(_DEICTIC_RE.search(q))
 
 
 def _maybe_recall_memory(
@@ -308,9 +314,11 @@ def _maybe_recall_memory(
         parts.append(f"- {content} (relevance: {score:.2f})")
     summary = "Prior research context:\n" + "\n".join(parts)
     # Recalled text is derived from previously fetched pages: keep it
-    # delimited as untrusted data like any other tool output.
+    # delimited as untrusted data like any other tool output. Insert it
+    # after the prior conversation turns and before the current query.
+    insert_at = max(len(messages) - 1, 1)
     messages.insert(
-        1, HumanMessage(content=security.wrap_untrusted(summary, "long-term memory"))
+        insert_at, HumanMessage(content=security.wrap_untrusted(summary, "long-term memory"))
     )
 
 
@@ -1088,7 +1096,7 @@ def run(
     traffic.close()
     logutil.close_log()
 
-    if history is not None:
+    if history is not None and answer.strip():
         history.add(query, answer)
 
     # M1: Auto-remember research results — write a dated summary
@@ -1103,7 +1111,7 @@ def run(
                 answer,
                 metadata={
                     "title": query,
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                 },
             )
         except Exception:
