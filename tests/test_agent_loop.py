@@ -158,6 +158,30 @@ def test_final_telemetry_uses_generation_time():
     assert telemetry["tokens_per_second"] == 50.0
     assert telemetry["run_elapsed"] == 5.0
 
+    telemetry = agent._final_telemetry(
+        {
+            "tokens": 110,
+            "prompt_tokens": 10,
+            "completion_tokens": 100,
+            "generation_time": 2.0,
+            "elapsed": 2.6,
+            "ttft": 0.2,
+        },
+        5.0,
+    )
+    assert telemetry["output_tokens"] == 100
+    assert telemetry["generation_time"] == 2.0
+    assert telemetry["tokens_per_second"] == 50.0
+
+
+def test_tokens_per_second_helper():
+    from research_agent import logutil
+
+    assert logutil.tokens_per_second(100, 2.0, elapsed=5.0, ttft=0.5) == 50.0
+    assert logutil.tokens_per_second(100, 0.0, elapsed=2.2, ttft=0.2) == 50.0
+    assert logutil.tokens_per_second(0, 2.0) == 0.0
+    assert logutil.tokens_per_second(100, 0.0, elapsed=0.5, ttft=0.5) == 0.0
+
 
 def test_server_history_and_query():
     from research_agent import server

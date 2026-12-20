@@ -56,3 +56,15 @@ def test_varied_reasoning_does_not_trigger():
     text, calls, info, fake = _run(chunks)
     assert info["reasoning_loop"] is False
     assert text == "done"
+
+
+def test_estimated_usage_counts_reasoning_tokens():
+    chunks = [
+        Chunk(reasoning="Thinking through the answer carefully. " * 4),
+        Chunk(content="The final answer is 42."),
+    ]
+    text, calls, info, fake = _run(chunks)
+    assert text == "The final answer is 42."
+    assert info["completion_tokens"] > 4
+    assert info["tokens"] == info["prompt_tokens"] + info["completion_tokens"]
+    assert info["generation_time"] >= 0.0

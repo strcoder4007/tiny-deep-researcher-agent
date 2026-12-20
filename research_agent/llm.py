@@ -392,7 +392,8 @@ def chat(
 
     Returns (text, toolcalls, info) where:
       - toolcalls is a list of {"tool": name, "args": {...}} (empty list if no tool call)
-      - info is {"elapsed": float, "tokens": int, "prompt_tokens": int, "ttft": float}
+      - info carries elapsed/time-to-first-token/generation_time and
+        prompt/completion/total token counts (used for the UI telemetry)
 
     ``on_event`` receives dict events (``reasoning`` / ``text`` deltas) for
     streaming UIs; exceptions from the callback are ignored.
@@ -427,24 +428,29 @@ def chat(
 
     stream_iter = iter(llm.stream(messages))
     for chunk in stream_iter:
-        if first_token_time is None:
-            first_token_time = time.perf_counter()
         # Usage usually arrives on a final content-less chunk, so collect
         # it from every chunk instead of only the last content chunk.
         usage_meta = getattr(chunk, "usage_metadata", None)
         if usage_meta:
             token_usage = {
-                "prompt_tokens": usage_meta.get("input_tokens", 0),
-                "completion_tokens": usage_meta.get("output_tokens", 0),
-                "total_tokens": usage_meta.get("total_tokens", 0),
+                "prompt_tokens": usage_meta.get("input_tokens")
+                or token_usage.get("prompt_tokens", 0),
+                "completion_tokens": usage_meta.get("output_tokens")
+                or token_usage.get("completion_tokens", 0),
+                "total_tokens": usage_meta.get("total_tokens")
+                or token_usage.get("total_tokens", 0),
             }
         else:
             fallback_usage = (getattr(chunk, "response_metadata", None) or {}).get("token_usage")
             if fallback_usage:
-                token_usage = fallback_usage
+                token_usage = {**token_usage, **fallback_usage}
         extra = getattr(chunk, "additional_kwargs", None) or {}
         reasoning_delta = extra.get("reasoning_content") or extra.get("reasoning")
         if reasoning_delta:
+            # TTFT is the first *output* token (reasoning or content), not an
+            # empty role/usage chunk the server may emit before it.
+            if first_token_time is None:
+                first_token_time = time.perf_counter()
             reasoning_chunks.append(str(reasoning_delta))
             _emit({"type": "reasoning", "delta": str(reasoning_delta)})
             # Show reasoning live, dimmed, before any content — every turn,
@@ -477,6 +483,8 @@ def chat(
                     break
         content = getattr(chunk, "content", "")
         if content:
+            if first_token_time is None:
+                first_token_time = time.perf_counter()
             chunks.append(str(content))
             # Heuristic: decide from the accumulated buffer whether this
             # turn is structured (JSON tool call / fence) or plain text.
@@ -534,21 +542,47 @@ def chat(
         print()
 
     reasoning = "".join(reasoning_chunks).strip()
-    total_tokens = token_usage.get("total_tokens", 0)
-    prompt_tokens = token_usage.get("prompt_tokens", 0)
+    prompt_tokens = int(token_usage.get("prompt_tokens", 0) or 0)
+    completion_tokens = int(token_usage.get("completion_tokens", 0) or 0)
+    total_tokens = int(token_usage.get("total_tokens", 0) or 0)
     estimated = False
-    if not total_tokens and not prompt_tokens:
+    if total_tokens <= 0 and (prompt_tokens or completion_tokens):
+        total_tokens = prompt_tokens + completion_tokens
+    if total_tokens <= 0:
         # Server ignored include_usage — fall back to a rough estimate so
-        # the budget guard / compression trigger still work.
+        # the budget guard / compression trigger still work. Reasoning tokens
+        # count as completion tokens too.
         estimated = True
         prompt_tokens = sum(
             count_tokens(None, str(getattr(m, "content", m))) for m in messages
         )
-        total_tokens = prompt_tokens + count_tokens(None, text)
+        completion_tokens = count_tokens(None, text) + count_tokens(None, reasoning)
+        total_tokens = prompt_tokens + completion_tokens
+    else:
+        # Some servers omit one side of the usage breakdown; derive it from
+        # total rather than reporting 0 output tokens (and thus 0 tok/s).
+        if prompt_tokens <= 0:
+            prompt_tokens = sum(
+                count_tokens(None, str(getattr(m, "content", m))) for m in messages
+            )
+            estimated = True
+        if completion_tokens <= 0:
+            completion_tokens = max(total_tokens - prompt_tokens, 0)
+            if completion_tokens <= 0:
+                completion_tokens = count_tokens(None, text) + count_tokens(
+                    None, reasoning
+                )
+                total_tokens = prompt_tokens + completion_tokens
+                estimated = True
+        if total_tokens < prompt_tokens + completion_tokens:
+            total_tokens = prompt_tokens + completion_tokens
+    generation_time = max(elapsed - ttft, 0.0)
     info = {
         "elapsed": elapsed,
+        "generation_time": generation_time,
         "tokens": total_tokens,
         "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
         "ttft": ttft,
         "streamed": streamed,
         "reasoning": reasoning,
@@ -559,7 +593,14 @@ def chat(
         logutil.stage("llm")
         + logutil.green(" done")
         + "  "
-        + logutil.status_line(elapsed, total_tokens, prompt_tokens, config.LLM_NUM_CTX, ttft)
+        + logutil.status_line(
+            elapsed,
+            total_tokens,
+            prompt_tokens,
+            config.LLM_NUM_CTX,
+            ttft,
+            gen_time=generation_time,
+        )
         + (logutil.dim(" (estimated)") if estimated else "")
     )
 

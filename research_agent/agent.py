@@ -460,21 +460,23 @@ def _final_telemetry(
         }
     total_tokens = int(info.get("tokens", 0) or 0)
     prompt_tokens = int(info.get("prompt_tokens", 0) or 0)
-    output_tokens = max(total_tokens - prompt_tokens, 0)
+    output_tokens = int(info.get("completion_tokens", 0) or 0)
+    if output_tokens <= 0:
+        output_tokens = max(total_tokens - prompt_tokens, 0)
     elapsed = float(info.get("elapsed", 0.0) or 0.0)
     ttft = float(info.get("ttft", 0.0) or 0.0)
-    gen_time = max(elapsed - ttft, 0.0)
-    if output_tokens > 0 and gen_time > 0:
-        tokens_per_second = output_tokens / gen_time
-    elif output_tokens > 0 and elapsed > 0:
-        tokens_per_second = output_tokens / elapsed
-    else:
-        tokens_per_second = 0.0
+    gen_time = float(info.get("generation_time", 0.0) or 0.0)
+    if gen_time <= 0:
+        gen_time = max(elapsed - ttft, 0.0)
+    tokens_per_second = logutil.tokens_per_second(
+        output_tokens, gen_time, elapsed, ttft
+    )
     return {
         "ttft": round(ttft, 3),
         "tokens_per_second": round(tokens_per_second, 2),
         "output_tokens": output_tokens,
         "prompt_tokens": prompt_tokens,
+        "generation_time": round(gen_time, 3),
         "llm_elapsed": round(elapsed, 3),
         "run_elapsed": round(run_elapsed, 2),
     }
@@ -638,7 +640,11 @@ def run(
             total_tokens += info["tokens"]
             total_prompt_tokens += info["prompt_tokens"]
             last_prompt_tokens = info["prompt_tokens"]
-            total_gen_time += max(info["elapsed"] - info.get("ttft", 0.0), 0.0)
+            total_gen_time += max(
+                float(info.get("generation_time", 0.0))
+                or (info["elapsed"] - info.get("ttft", 0.0)),
+                0.0,
+            )
             # The model may repeat its prose answer inside a
             # {"final_answer": ...} block; prefer that payload when present.
             answer = llm.extract_final_answer(text) or (
@@ -681,7 +687,11 @@ def run(
         total_tokens += info["tokens"]
         total_prompt_tokens += info["prompt_tokens"]
         last_prompt_tokens = info["prompt_tokens"]
-        total_gen_time += max(info["elapsed"] - info.get("ttft", 0.0), 0.0)
+        total_gen_time += max(
+            float(info.get("generation_time", 0.0))
+            or (info["elapsed"] - info.get("ttft", 0.0)),
+            0.0,
+        )
 
         # Nudge retry once on empty/degenerate output (HLD §13.16 pattern).
         if not text.strip() and not calls:
@@ -715,7 +725,11 @@ def run(
             total_tokens += nudge_info["tokens"]
             total_prompt_tokens += nudge_info["prompt_tokens"]
             last_prompt_tokens = nudge_info["prompt_tokens"]
-            total_gen_time += max(nudge_info["elapsed"] - nudge_info.get("ttft", 0.0), 0.0)
+            total_gen_time += max(
+                float(nudge_info.get("generation_time", 0.0))
+                or (nudge_info["elapsed"] - nudge_info.get("ttft", 0.0)),
+                0.0,
+            )
             if not text.strip() and not nudge_calls:
                 errors.append(f"step {step}: empty model output after nudge")
                 break
