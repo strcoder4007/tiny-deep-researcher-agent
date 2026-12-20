@@ -445,6 +445,41 @@ def _search_result_groups(name: str, result: Any) -> List[List[Dict[str, Any]]]:
     return []
 
 
+def _final_telemetry(
+    info: Optional[Dict[str, Any]], run_elapsed: float
+) -> Dict[str, Any]:
+    """Per-response generation telemetry from the final answering LLM call."""
+    if not info:
+        return {
+            "ttft": 0.0,
+            "tokens_per_second": 0.0,
+            "output_tokens": 0,
+            "prompt_tokens": 0,
+            "llm_elapsed": 0.0,
+            "run_elapsed": round(run_elapsed, 2),
+        }
+    total_tokens = int(info.get("tokens", 0) or 0)
+    prompt_tokens = int(info.get("prompt_tokens", 0) or 0)
+    output_tokens = max(total_tokens - prompt_tokens, 0)
+    elapsed = float(info.get("elapsed", 0.0) or 0.0)
+    ttft = float(info.get("ttft", 0.0) or 0.0)
+    gen_time = max(elapsed - ttft, 0.0)
+    if output_tokens > 0 and gen_time > 0:
+        tokens_per_second = output_tokens / gen_time
+    elif output_tokens > 0 and elapsed > 0:
+        tokens_per_second = output_tokens / elapsed
+    else:
+        tokens_per_second = 0.0
+    return {
+        "ttft": round(ttft, 3),
+        "tokens_per_second": round(tokens_per_second, 2),
+        "output_tokens": output_tokens,
+        "prompt_tokens": prompt_tokens,
+        "llm_elapsed": round(elapsed, 3),
+        "run_elapsed": round(run_elapsed, 2),
+    }
+
+
 def _with_highlight_fallback(
     url: str, result: Any, highlights: Dict[str, str]
 ) -> Any:
@@ -545,6 +580,7 @@ def run(
     errors: List[str] = []
     answer = ""
     answer_streamed = False
+    final_info: Optional[Dict[str, Any]] = None
     total_tokens = 0
     total_prompt_tokens = 0
     last_prompt_tokens = 0
@@ -611,6 +647,7 @@ def run(
             if not answer.strip():
                 errors.append(f"step {step}: finalize step produced no answer")
             answer_streamed = bool(info.get("streamed"))
+            final_info = info
             steps.append({"step": step, "tool": None, "answer": answer})
             if verbose:
                 preview = "(streamed above)" if answer_streamed else answer
@@ -727,6 +764,7 @@ def run(
             # so the answer is not duplicated by the surrounding prose.
             answer = llm.extract_final_answer(text) or text
             answer_streamed = bool(info.get("streamed"))
+            final_info = info
             steps.append({"step": step, "tool": None, "answer": answer})
             if verbose:
                 preview = "(streamed above)" if answer_streamed else text
@@ -1086,6 +1124,7 @@ def run(
         _compress_messages(messages, tools, total_prompt_tokens, context_total)
 
         if has_final:
+            final_info = info
             break
 
     else:
@@ -1126,6 +1165,8 @@ def run(
     )
     logutil.log_only(logutil.agent(f"Answer: {answer}"))
     logutil.log_only(logutil.separator())
+    run_elapsed = total_time + total_tool_time + total_fetch_time
+    telemetry = _final_telemetry(final_info, run_elapsed)
     traffic.log(
         "run_end",
         answer=answer,
@@ -1134,6 +1175,7 @@ def run(
         tokens=total_tokens,
         prompt_tokens=total_prompt_tokens,
         last_prompt_tokens=last_prompt_tokens,
+        telemetry=telemetry,
     )
     traffic.close()
     logutil.close_log()
@@ -1171,7 +1213,8 @@ def run(
         "prompt_tokens": total_prompt_tokens,
         "last_prompt_tokens": last_prompt_tokens,
         "model": config.LLM_MODEL,
-        "elapsed": round(total_time + total_tool_time + total_fetch_time, 2),
+        "elapsed": round(run_elapsed, 2),
+        "telemetry": telemetry,
     }
 
 

@@ -136,6 +136,27 @@ def test_run_emits_streaming_events(tmp_path, monkeypatch):
     assert "text" in types
     assert "tool_start" in types
     assert "tool_result" in types
+    telemetry = result["telemetry"]
+    assert telemetry["output_tokens"] == 5
+    assert telemetry["prompt_tokens"] == 5
+    assert telemetry["ttft"] == 0.0
+    assert telemetry["tokens_per_second"] == 50.0
+
+
+def test_final_telemetry_uses_generation_time():
+    telemetry = agent._final_telemetry(
+        {
+            "tokens": 110,
+            "prompt_tokens": 10,
+            "elapsed": 2.2,
+            "ttft": 0.2,
+        },
+        5.0,
+    )
+    assert telemetry["output_tokens"] == 100
+    assert telemetry["ttft"] == 0.2
+    assert telemetry["tokens_per_second"] == 50.0
+    assert telemetry["run_elapsed"] == 5.0
 
 
 def test_server_history_and_query():

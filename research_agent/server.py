@@ -12,7 +12,7 @@ The UI (a separate assistant-ui Next.js repo) posts the full conversation to
     {"type": "text", "delta": "..."}
     {"type": "tool_start", "step": 1, "tool": "...", "args": {...}}
     {"type": "tool_result", "step": 1, "tool": "...", "error": false, ...}
-    {"type": "final", "answer": "...", "references": [...], ...}
+    {"type": "final", "answer": "...", "references": [...], "telemetry": {...}, ...}
     {"type": "error", "message": "..."}
 
 Runs are serialized: the agent's logging/traffic/final-answer state is
@@ -135,6 +135,7 @@ def _chat_stream(request: ChatRequest):
                     "errors": result.get("errors", []),
                     "tokens": result.get("tokens", 0),
                     "elapsed": result.get("elapsed", 0),
+                    "telemetry": result.get("telemetry") or {},
                 }
             )
         else:
