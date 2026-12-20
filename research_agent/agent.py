@@ -1187,6 +1187,8 @@ def run(
     logutil.log_only(logutil.separator())
     run_elapsed = total_time + total_tool_time + total_fetch_time
     telemetry = _final_telemetry(final_info, run_elapsed)
+    telemetry["context_used"] = last_prompt_tokens
+    telemetry["context_total"] = context_total
     traffic.log(
         "run_end",
         answer=answer,
@@ -1232,6 +1234,8 @@ def run(
         "tokens": total_tokens,
         "prompt_tokens": total_prompt_tokens,
         "last_prompt_tokens": last_prompt_tokens,
+        "context_used": last_prompt_tokens,
+        "context_total": context_total,
         "model": config.LLM_MODEL,
         "elapsed": round(run_elapsed, 2),
         "telemetry": telemetry,

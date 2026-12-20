@@ -141,6 +141,10 @@ def test_run_emits_streaming_events(tmp_path, monkeypatch):
     assert telemetry["prompt_tokens"] == 5
     assert telemetry["ttft"] == 0.0
     assert telemetry["tokens_per_second"] == 50.0
+    assert result["context_used"] == 5
+    assert result["context_total"] == config.LLM_NUM_CTX
+    assert telemetry["context_used"] == 5
+    assert telemetry["context_total"] == config.LLM_NUM_CTX
 
 
 def test_final_telemetry_uses_generation_time():
